@@ -14574,6 +14574,13 @@ async function pageAgreement(root, agreementId) {
         { key: 'Description', label: 'What happened' },
         { key: 'Amount', label: 'Amount', align: 'right', render: r => cash(r.Amount) },
         { key: 'Recovered', label: 'Recovered', align: 'right', render: r => cash(r.Recovered) },
+        // The bills it was deducted on (owner, 30 Nov 2026); one not yet approved is held, not counted.
+        { key: 'Deductions', label: 'Deducted on', render: r => (r.Deductions || []).length
+            ? r.Deductions.map(x => `<a href="#" data-recbill="${UI.esc(x.SubBillID)}" class="mono">${UI.esc(x.SubBillID)}</a>` +
+                (x.BillNumber ? ` <span class="muted">${UI.esc(x.BillNumber)}</span>` : '') +
+                ` <span class="muted">${UI.esc(UI.fmt.date(x.BillDate))}</span> ${cash(x.Amount)}` +
+                (x.Counted ? '' : ` <span class="muted">(bill ${UI.esc(String(x.Status).toLowerCase())}, not yet counted)</span>`)).join('<br>')
+            : '<span class="muted">—</span>' },
         { key: 'Outstanding', label: 'Still to recover', align: 'right', render: r => r.Outstanding ? `<strong>${cash(r.Outstanding)}</strong>` : '—' },
         { key: 'Status', label: 'Status', render: r => UI.badge(r.Status, tone[r.Status]) +
             (r.DecisionRemarks ? `<br><span class="muted" style="font-size:12px">${UI.esc(r.DecisionRemarks)}</span>` : '') },
@@ -14586,6 +14593,9 @@ async function pageAgreement(root, agreementId) {
       empty: UI.emptyState('No recovery notes', 'Raise one when the subcontractor damages, wastes or delays, with the reason and amount.')
     });
     const back = () => navigate('agreement', agreementId);
+    recHost.querySelectorAll('[data-recbill]').forEach(el => {
+      el.onclick = e => { e.preventDefault(); navigate('subbill', el.dataset.recbill); };
+    });
     recHost.querySelectorAll('[data-recok]').forEach(b => { b.onclick = async () => {
       try { UI.success('Approved', (await api('decideSubRecoveryNote', b.dataset.recok, 'APPROVE', '')).message); back(); }
       catch (e) { UI.error('Not approved', e.message); } }; });
@@ -14910,6 +14920,30 @@ async function subBillForm(agreementId, agreementData, onSaved, existing) {
   const isMeasured = allItems.length > 0;
   // Approved recovery notes still to come off (12 Nov 2026); a bill being corrected gets its own back.
   const recAvail = Number(agreementData.recoveryPendingTotal || 0) + (editing ? Number(existing.bill.OtherRecovery || 0) : 0);
+  // The approved notes a recovery is taken from, oldest first (owner, 30 Nov 2026), as the server takes them:
+  // what each still has to recover, plus, when correcting a bill, what this bill already holds of it.
+  const recNotes = (() => {
+    const m = new Map();
+    (agreementData.recoveryPending || []).forEach(p => m.set(p.RecoveryNoteID,
+      { id: p.RecoveryNoteID, left: Number(p.Left) || 0, category: p.Category, date: p.NoteDate || '' }));
+    if (editing) (existing.recoveries || []).forEach(r => {
+      const x = m.get(r.RecoveryNoteID);
+      if (x) x.left += Number(r.Amount) || 0;
+      else m.set(r.RecoveryNoteID, { id: r.RecoveryNoteID, left: Number(r.Amount) || 0, category: r.Category, date: r.NoteDate || '' });
+    });
+    return Array.from(m.values()).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id < b.id ? -1 : 1));
+  })();
+  const recoveryFrom = amount => {
+    let rest = Math.round(amount * 100) / 100;
+    const out = [];
+    for (const n of recNotes) {
+      if (rest <= 0.004) break;
+      const take = Math.round(Math.min(rest, n.left) * 100) / 100;
+      if (take > 0) out.push({ id: n.id, category: n.category, take });
+      rest = Math.round((rest - take) * 100) / 100;
+    }
+    return out;
+  };
   // Owed (or to come back) on work billed before a rate changed: it goes on this bill.
   const revisions = allItems.filter(i => Number(i.RateDifference || 0) !== 0);
   const revisionTotal = revisions.reduce((t, i) => t + Number(i.RateDifference), 0);
@@ -15103,7 +15137,9 @@ async function subBillForm(agreementId, agreementData, onSaved, existing) {
         '<span id="billRet">−' + cash(retention) + '</span></div>' +
       '<div><span>Less advance recovery</span><span id="billAdv">−' + cash(advance) + '</span></div>' +
       (tax ? '<div><span>Plus tax</span><span>+' + cash(tax) + '</span></div>' : '') +
-      (other ? '<div><span>Less recovery (damage / penalty)</span><span id="billOther">−' + cash(other) + '</span></div>' : '') +
+      (other ? '<div><span>Less recovery (damage / penalty)</span><span id="billOther">−' + cash(other) + '</span></div>' +
+        recoveryFrom(other).map(r => '<div style="font-size:12px;padding-left:12px"><span class="muted"><span class="mono">' +
+          UI.esc(r.id) + '</span> · ' + UI.esc(r.category || '') + '</span><span class="muted" style="white-space:nowrap">−' + cash(r.take) + '</span></div>').join('') : '') +
       '<div class="grand"><span>Net payable</span>' +
         '<strong id="billNet">' + cash(net) + '</strong></div>' +
       (gross > p.remaining
@@ -15218,7 +15254,11 @@ async function pageSubBill(root, billId) {
              <div><span>Work done this period</span><span id="sbGross">${cash(b.GrossAmount)}</span></div>
              <div><span>Less retention</span><span id="sbRet">−${cash(b.RetentionAmount)}</span></div>
              <div><span>Less advance recovery</span><span id="sbAdv">−${cash(b.AdvanceRecovery)}</span></div>
-             ${b.OtherRecovery ? `<div><span>Less recovery (damage / penalty)</span><span>−${cash(b.OtherRecovery)}</span></div>` : ''}
+             ${b.OtherRecovery ? `<div><span>Less recovery (damage / penalty)</span><span>−${cash(b.OtherRecovery)}</span></div>` +
+               // The recovery notes it deducted, by number (owner, 30 Nov 2026).
+               (d.recoveries || []).map(r => `<div style="font-size:12px;padding-left:12px"><span class="muted">
+                 <span class="mono">${UI.esc(r.RecoveryNoteID)}</span> · ${UI.esc(r.Category || '')}${r.Description
+                   ? ' — ' + UI.esc(r.Description) : ''}</span><span class="muted" style="white-space:nowrap">−${cash(r.Amount)}</span></div>`).join('') : ''}
              ${b.TaxAmount ? `<div><span>Plus tax</span><span>+${cash(b.TaxAmount)}</span></div>` : ''}
              <div class="grand"><span>Net payable</span><strong id="sbNet">${cash(b.NetPayable)}</strong></div>
              <div><span>Paid to date</span><span id="sbPaid">${cash(d.paidToDate)}</span></div>
@@ -20178,7 +20218,12 @@ const PRINT_BODIES = {
         <tr><td>Work done this period</td><td class="r">${money(b.GrossAmount)}</td></tr>
         <tr><td>Less retention</td><td class="r">− ${n(b.RetentionAmount)}</td></tr>
         <tr><td>Less advance recovery</td><td class="r">− ${n(b.AdvanceRecovery)}</td></tr>
-        ${Number(b.OtherRecovery) ? `<tr><td>Less recovery (damage / wastage / penalty)</td><td class="r">− ${n(b.OtherRecovery)}</td></tr>` : ''}
+        ${Number(b.OtherRecovery) ? `<tr><td>Less recovery (damage / wastage / penalty)${(d.recoveries || []).length
+            // The recovery notes it deducted, by number (owner, 30 Nov 2026).
+            ? (d.recoveries || []).map(r => `<br><small>${UI.esc(r.RecoveryNoteID)}${r.NoteDate ? ' of ' + UI.esc(UI.fmt.date(r.NoteDate)) : ''} · ${UI.esc(r.Category || '')}${
+                r.Description ? ' — ' + UI.esc(r.Description) : ''}${Number(r.NoteAmount) && Math.abs(Number(r.NoteAmount) - Number(r.Amount)) > 0.004
+                ? ' (' + n(r.Amount) + ' of ' + n(r.NoteAmount) + ')' : ''}: ${n(r.Amount)}</small>`).join('') : ''}</td>
+          <td class="r">− ${n(b.OtherRecovery)}</td></tr>` : ''}
         ${Number(b.TaxAmount) ? `<tr><td>Add tax</td><td class="r">${n(b.TaxAmount)}</td></tr>` : ''}
         <tr class="total"><td>Net payable</td><td class="r">${money(b.NetPayable)}</td></tr>
         ${paid ? `<tr><td>Paid to date</td><td class="r">${money(paid)}</td></tr>
@@ -21153,7 +21198,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'e9bdcf58e55e';
+window.PMS_BUILD = '53171dafca95';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
