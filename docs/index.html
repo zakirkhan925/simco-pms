@@ -6161,6 +6161,26 @@ async function loadVendorLedger(vendorId) {
     host.querySelectorAll('[data-revpay]').forEach(b => {
       b.onclick = () => {
         const e = d.entries.find(x => x.ref === b.dataset.revpay);
+        // One cheque against several invoices is reversed whole (30 Nov 2026): say so, with every invoice.
+        const mates = e.group ? d.entries.filter(x => x.type === 'Payment' && x.group === e.group) : [];
+        if (mates.length > 1) {
+          const tot = mates.reduce((s, x) => s + Number(x.gross ?? x.credit), 0);
+          openReasonModal({
+            title: 'Reverse cheque ' + e.group,
+            label: 'Why is this being reversed?',
+            confirmLabel: 'Reverse the whole cheque', danger: true,
+            intro: `This cheque paid <strong>${mates.length} invoices</strong>, ${UI.esc(UI.fmt.money(tot, sym))} in all:
+              ${mates.map(x => `<span class="mono">${UI.esc(x.related)}</span> ${UI.esc(UI.fmt.money(x.gross ?? x.credit, sym))}`).join(' · ')}.
+              All of it is reversed together and every one of those invoices is open again. The entries stay on the record
+              marked Reversed — nothing is deleted.`,
+            onConfirm: async reason => {
+              const res = await api('reverseVendorPayment', e.ref, reason);
+              UI.success('Reversed', res.message);
+              loadVendorLedger(vendorId);
+            }
+          });
+          return;
+        }
         openReasonModal({
           title: 'Reverse payment ' + e.ref,
           label: 'Why is this being reversed?',
@@ -6760,50 +6780,151 @@ async function openVendorPaymentForm(vendor, onSaved) {
 
   const sym = App.settings.currencySymbol || 'Rs';
   const fields = [
-    { name: 'SupplierInvoiceID', label: 'Against invoice', type: 'select',
-      options: [{ value: '', label: '— none: this is an advance —' }].concat(open.map(e => ({ value: e.ref, label: e.ref }))),
-      hint: open.length ? 'Leave blank to record an advance (on account). It counts against what the vendor is owed.'
-                        : 'No unpaid invoices — this will be recorded as an advance (on account).' },
     { name: 'POID', label: 'Advance against order', type: 'select',
       options: [{ value: '', label: '—' }].concat(orders.map(o => ({ value: o.POID,
         label: o.POID + ' — ' + (o.ProjectName || o.ProjectID) + ' · ' + UI.fmt.money(o.Total, sym) }))),
-      hint: 'For an advance only. Its project is taken from the order.' },
+      hint: 'For an advance only (no invoice ticked). Its project is taken from the order.' },
     { name: 'ProjectID', label: 'Project (when not against an invoice or order)', type: 'select',
       options: [{ value: '', label: '— choose —' }, { value: 'HEAD_OFFICE', label: 'Head office (no project)' }]
         .concat(projects.map(p => ({ value: p.ProjectID, label: p.ProjectName }))),
       hint: 'An invoice or an order brings its own project. Otherwise say which project this money is for, or Head office.' },
     { name: 'PaymentDate', label: 'Payment date', type: 'date', required: true,
       value: new Date().toISOString().slice(0, 10) },
-    { name: 'Amount', label: 'Amount', type: 'number', required: true },
+    { name: 'Amount', label: 'Amount', type: 'number', required: true,
+      hint: 'With invoices ticked above, this is their total.' },
     { name: 'TaxWithheld', label: 'Tax withheld', type: 'number', value: 0,
-      hint: 'Deducted at source. The vendor receives the amount less this.' },
+      hint: 'Deducted at source. The vendor receives the amount less this. With several invoices ticked it is split ' +
+        'over them by amount; change any line above.' },
     { name: 'Method', label: 'Method', type: 'select',
       options: (App.enums.PAYMENT_METHODS || ['Bank transfer', 'Cheque', 'Cash']) },
     ...bankFieldFor(), { name: 'Reference', label: 'Cheque / transfer number' },
     // Paid to a subcontractor's supplier, recovered from his bills (owner, 20 Nov 2026).
     { name: 'OnBehalfSubcontractorID', label: 'On behalf of a subcontractor', type: 'select', span: 2,
-      options: behalfOptions, hint: ON_BEHALF_HINT },
+      options: behalfOptions, hint: ON_BEHALF_HINT + ' Not with several invoices on one cheque.' },
     { name: 'Remarks', label: 'Remarks', type: 'textarea', span: 2 }
   ];
   const body = UI.el('div');
+  // One cheque against several invoices (owner, 30 Nov 2026): tick them, each with what is paid on it.
+  // None ticked is an advance; one is an ordinary payment; two or more, one cheque with a line each.
+  const n2 = x => Math.round((Number(x) || 0) * 100) / 100;
+  const invBox = UI.el('div', { class: 'card', style: 'margin:0 0 14px;padding:10px 12px' });
   if (open.length) {
-    const b = UI.el('div', { class: 'banner banner-info' });
-    b.innerHTML = `<div>Unpaid invoices: ${open.map(e =>
-      `<span class="mono">${UI.esc(e.ref)}</span> ${UI.fmt.money(e.debit, sym)}`).join(' · ')}</div>`;
-    body.appendChild(b);
+    invBox.innerHTML = `<div style="font-weight:600;margin-bottom:6px">Against invoices
+        <span class="muted" style="font-weight:400">— tick one or more; none ticked records an advance</span></div>
+      <div class="table-wrap"><table class="data" id="payInvTable"><thead><tr>
+        <th style="width:30px"><input type="checkbox" id="payInvAll" title="Tick all"></th>
+        <th>Invoice</th><th>Date</th><th>Project</th><th class="num">Invoice</th><th class="num">Still owed</th>
+        <th class="num" style="width:130px">Pay now</th><th class="num" style="width:110px">Tax withheld</th></tr></thead>
+      <tbody>${open.map((e, i) => {
+        const owed = n2(e.outstanding != null ? e.outstanding : e.debit);
+        return `<tr data-i="${i}">
+          <td><input type="checkbox" class="pinv-tick"></td>
+          <td><span class="mono">${UI.esc(e.ref)}</span>${e.document ? '<br><span class="muted">' + UI.esc(e.document) + '</span>' : ''}</td>
+          <td>${UI.esc(UI.fmt.date(e.date))}</td><td>${UI.esc(e.project || '—')}</td>
+          <td class="num">${UI.esc(UI.fmt.money(e.debit, sym))}</td>
+          <td class="num">${UI.esc(UI.fmt.money(owed, sym))}${e.status === 'Partially Paid' ? '<br><span class="muted">part paid</span>' : ''}</td>
+          <td class="num"><input class="input pinv-amt" type="number" step="any" min="0" max="${owed}" value="${owed}" disabled
+            style="width:120px;text-align:right" data-owed="${owed}"></td>
+          <td class="num"><input class="input pinv-tax" type="number" step="any" min="0" value="0" disabled
+            style="width:100px;text-align:right"></td></tr>`; }).join('')}</tbody>
+      <tfoot><tr><td></td><td colspan="5" class="num"><strong id="payInvCount">No invoice ticked: an advance</strong></td>
+        <td class="num"><strong id="payInvTotal">—</strong></td><td class="num"><strong id="payInvTax">—</strong></td></tr></tfoot>
+      </table></div>`;
+  } else {
+    invBox.innerHTML = '<div class="muted">No unpaid invoices: this will be recorded as an advance (on account).</div>';
   }
+  body.appendChild(invBox);
   const form = UI.form(fields, {});
   body.appendChild(form);
+  const amtField = form.querySelector('[name="Amount"]'), taxField = form.querySelector('[name="TaxWithheld"]');
+  const rowsOf = () => Array.from(invBox.querySelectorAll('#payInvTable tbody tr'));
+  const ticked = () => rowsOf().filter(r => r.querySelector('.pinv-tick').checked);
+  // The totals follow the ticked lines; the advance fields step aside while any is ticked.
+  const recount = () => {
+    const t = ticked();
+    const total = n2(t.reduce((s, r) => s + n2(r.querySelector('.pinv-amt').value), 0));
+    const tax = n2(t.reduce((s, r) => s + n2(r.querySelector('.pinv-tax').value), 0));
+    if (!open.length) return;
+    invBox.querySelector('#payInvCount').textContent = !t.length ? 'No invoice ticked: an advance'
+      : t.length === 1 ? '1 invoice ticked' : t.length + ' invoices on one cheque';
+    invBox.querySelector('#payInvTotal').textContent = t.length ? UI.fmt.money(total, sym) : '—';
+    invBox.querySelector('#payInvTax').textContent = t.length ? UI.fmt.money(tax, sym) : '—';
+    if (t.length) { amtField.value = total; amtField.readOnly = true; taxField.value = tax; }
+    else amtField.readOnly = false;
+    ['POID', 'ProjectID'].forEach(n => { const f = form.querySelector(`[name="${n}"]`); if (f) { f.disabled = !!t.length; if (t.length) f.value = ''; } });
+    const ob = form.querySelector('[name="OnBehalfSubcontractorID"]');
+    if (ob) { ob.disabled = t.length > 1; if (t.length > 1) ob.value = ''; }
+  };
+  // One tax figure typed below is split over the ticked lines by amount, the paisa left on the last.
+  const splitTax = () => {
+    const t = ticked();
+    if (!t.length) return;
+    const whole = n2(taxField.value), total = t.reduce((s, r) => s + n2(r.querySelector('.pinv-amt').value), 0);
+    let left = whole;
+    t.forEach((r, i) => {
+      const share = i === t.length - 1 ? n2(left) : n2(whole * n2(r.querySelector('.pinv-amt').value) / (total || 1));
+      r.querySelector('.pinv-tax').value = share; left = n2(left - share);
+    });
+    recount();
+  };
+  rowsOf().forEach(r => {
+    const tick = r.querySelector('.pinv-tick'), amt = r.querySelector('.pinv-amt'), tax = r.querySelector('.pinv-tax');
+    tick.addEventListener('change', () => {
+      amt.disabled = tax.disabled = !tick.checked;
+      if (!tick.checked) { amt.value = amt.dataset.owed; tax.value = 0; }
+      recount();
+    });
+    amt.addEventListener('input', recount);
+    tax.addEventListener('input', recount);
+  });
+  const all = invBox.querySelector('#payInvAll');
+  if (all) all.addEventListener('change', () => rowsOf().forEach(r => {
+    const t = r.querySelector('.pinv-tick');
+    if (t.checked !== all.checked) { t.checked = all.checked; t.dispatchEvent(new Event('change')); }
+  }));
+  taxField.addEventListener('change', splitTax);
   UI.modal({
     title: 'Payment or advance — ' + vendor.CompanyName, size: 'wide', body,
     footer: [
       { label: 'Cancel', onClick: m => m.close() },
       { label: 'Record payment', class: 'btn-primary', onClick: async m => {
+        const t = ticked();
+        if (t.length) amtField.value = n2(t.reduce((s, r) => s + n2(r.querySelector('.pinv-amt').value), 0));
         const data = UI.validate(form, fields);
         if (!data) return;
         data.VendorID = vendor.VendorID;
-        if (data.SupplierInvoiceID) { data.POID = ''; data.ProjectID = ''; }   // the invoice names its own
-        else if (data.POID) {
+        const lines = t.map(r => {
+          const e = open[Number(r.dataset.i)];
+          return { SupplierInvoiceID: e.ref, Amount: n2(r.querySelector('.pinv-amt').value),
+                   TaxWithheld: n2(r.querySelector('.pinv-tax').value), owed: n2(r.querySelector('.pinv-amt').dataset.owed) };
+        });
+        const bad = lines.find(l => !(l.Amount > 0) || l.Amount > l.owed || l.TaxWithheld < 0 || l.TaxWithheld > l.Amount);
+        if (bad) {
+          UI.warn(!(bad.Amount > 0) ? `Enter what is paid against ${bad.SupplierInvoiceID}, or untick it.`
+            : bad.Amount > bad.owed ? `${bad.SupplierInvoiceID} still owes only ${UI.fmt.money(bad.owed, sym)}.`
+            : `The tax withheld against ${bad.SupplierInvoiceID} cannot be more than what is paid on it.`);
+          return;
+        }
+        if (lines.length > 1) {
+          // One cheque, several invoices: recorded together, all or nothing.
+          const payload = Object.assign({}, data, { Lines: lines.map(l => ({ SupplierInvoiceID: l.SupplierInvoiceID,
+            Amount: l.Amount, TaxWithheld: l.TaxWithheld })) });
+          delete payload.POID; delete payload.ProjectID; delete payload.OnBehalfSubcontractorID;
+          delete payload.Amount; delete payload.TaxWithheld;
+          m.busy(true);
+          try {
+            const res = await api('recordVendorPaymentGroup', payload);
+            m.close(); UI.success('Recorded', res.message);
+            if (onSaved) onSaved();
+          } catch (e) { UI.error('Could not record the payment', e.message); }
+          finally { m.busy(false); }
+          return;
+        }
+        if (lines.length === 1) {
+          data.SupplierInvoiceID = lines[0].SupplierInvoiceID;
+          data.Amount = lines[0].Amount; data.TaxWithheld = lines[0].TaxWithheld;
+          data.POID = ''; data.ProjectID = '';   // the invoice names its own
+        } else if (data.POID) {
           const o = orders.find(x => x.POID === data.POID);
           if (o) data.ProjectID = o.ProjectID;
         } else if (!data.ProjectID) {
@@ -20391,6 +20512,10 @@ function paymentVoucherHtml(p) {
       f({ hour: 'numeric', minute: '2-digit', hour12: true }).toUpperCase(); })();
 
   let pay, id, date, payee, desc, gross, tax = 0, method = '', floatName = '', reversed = false;
+  // One cheque against several invoices (owner, 30 Nov 2026): the whole cheque, a Dr line per invoice.
+  const grp = k === 'VENDORPAY' && d.group && (d.group.lines || []).length ? d.group : null;
+  const invName = l => (l.InvoiceNumber && l.InvoiceNumber !== l.SupplierInvoiceID ? l.InvoiceNumber + ' (' + l.SupplierInvoiceID + ')'
+    : l.SupplierInvoiceID);
   if (k === 'VENDORPAY') {
     pay = d.payment || {}; id = pay.VendorPaymentID; date = pay.PaymentDate;
     payee = d.vendor ? d.vendor.CompanyName : (L.VendorID || pay.VendorID);
@@ -20398,6 +20523,12 @@ function paymentVoucherHtml(p) {
     desc = pay.Remarks || (d.invoice ? 'Payment against invoice ' + (d.invoice.InvoiceNumber || d.invoice.SupplierInvoiceID)
       : pay.POID ? 'Advance against ' + pay.POID : 'Payment on account');
     reversed = !!d.isReversed || pay.Status === 'Reversed';
+    if (grp) {
+      id = grp.PaymentGroup; gross = Number(grp.Amount) || 0; tax = Number(grp.TaxWithheld) || 0;
+      desc = 'Payment against ' + grp.lines.length + ' invoices: ' + grp.lines.map(invName).join(', ') +
+        (pay.Remarks ? ' — ' + pay.Remarks : '');
+      reversed = grp.lines.every(l => l.Status === 'Reversed');
+    }
   } else if (k === 'SUBPAY') {
     pay = d.payment || {}; id = pay.SubPaymentID; date = pay.PaymentDate;
     payee = d.subcontractor ? d.subcontractor.CompanyName : (L.SubcontractorID || pay.SubcontractorID);
@@ -20434,11 +20565,21 @@ function paymentVoucherHtml(p) {
     ? p.voucherContact.ContactPerson : '';
 
   const headOffice = !proj;
-  const projCode = proj ? (proj.ProjectCode || proj.ProjectName || proj.ProjectID) : (headOffice ? 'Head Office' : '');
-  const projLoc = proj ? (proj.Location || proj.ProjectName || '') : (headOffice ? 'Head Office' : '');
+  // A cheque whose invoices are on more than one project says so in the head; each line names its own.
+  const grpProjects = grp ? Array.from(new Set(grp.lines.map(l => l.ProjectID))) : [];
+  const several = grpProjects.length > 1;
+  const lineProj = l => l.ProjectCode || l.ProjectName || l.ProjectID || '';
+  const projCode = several ? 'Several projects'
+    : proj ? (proj.ProjectCode || proj.ProjectName || proj.ProjectID) : (headOffice ? 'Head Office' : '');
+  const projLoc = several ? Array.from(new Set(grp.lines.map(l => l.ProjectName || l.ProjectID))).join(', ')
+    : proj ? (proj.Location || proj.ProjectName || '') : (headOffice ? 'Head Office' : '');
   const office = fromFloat ? floatName : 'Head Office';
 
-  const lines = [[payee, projCode, desc, gross, 0]];
+  const lines = grp
+    ? grp.lines.map(l => [payee, lineProj(l), 'Invoice ' + invName(l) +
+        (Number(l.InvoiceNet) && Number(l.Amount) < Number(l.InvoiceNet) ? ' — part payment of ' + n2(l.InvoiceNet) : '') +
+        (l.Status === 'Reversed' ? ' — reversed' : ''), Number(l.Amount) || 0, 0])
+    : [[payee, projCode, desc, gross, 0]];
   lines.push([creditGl, projCode, creditGl + (pay.Reference ? ' — ' + pay.Reference : ''), 0, net]);
   if (tax) lines.push(['Withholding tax payable', projCode, 'Tax withheld from ' + payee, 0, tax]);
   const totalDr = lines.reduce((s, l) => s + l[3], 0), totalCr = lines.reduce((s, l) => s + l[4], 0);
@@ -20511,7 +20652,7 @@ ${reversed ? `<div class="rev">REVERSED${pay.ReversedAt ? ' on ' + e(day(pay.Rev
           <td class="under" style="border-bottom:none;border-right:none">Date</td></tr></table>
   </td></tr>
 </table>
-<p class="muted">PMS ${e(id || '')}${pay.Method ? ' · ' + e(pay.Method) : ''} · Printed by ${e((App.user && App.user.Name) || 'unknown')} on ${e(printedAt)}</p>
+<p class="muted">PMS ${e(id || '')}${grp ? ' (one cheque: ' + e(grp.lines.map(l => l.VendorPaymentID).join(', ')) + ')' : ''}${pay.Method ? ' · ' + e(pay.Method) : ''} · Printed by ${e((App.user && App.user.Name) || 'unknown')} on ${e(printedAt)}</p>
 </body></html>`;
 }
 
@@ -21012,7 +21153,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'b23ce2af7116';
+window.PMS_BUILD = 'e9bdcf58e55e';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
