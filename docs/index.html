@@ -9849,7 +9849,15 @@ async function openStockRoomForm() {
 async function openOpeningStockForm(rooms) {
   rooms = workableRooms(rooms);
   let items = [];
-  try { items = (await api('listStockItems', { pageSize: 500, activeOnly: true })).data.rows; }
+  // Every active item, page by page (owner, 1 Dec 2026: the first 500 only, so items added since the
+  // IMS migration, SIM-001370 and on, never reached the list). The server pages at most 1,000 at a time.
+  try {
+    for (let page = 1; ; page++) {
+      const d = (await api('listStockItems', { pageSize: 1000, page, activeOnly: true })).data;
+      items = items.concat(d.rows || []);
+      if (page >= (d.totalPages || 1)) break;
+    }
+  }
   catch (e) { UI.error('Could not load the item master', e.message); return; }
   if (!items.length) { UI.warn('No items yet', 'Add items to the master first.'); return; }
   if (!rooms.length) { UI.warn('No stores yet', 'Create a stock room first.'); return; }
@@ -21241,7 +21249,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '54d907284cfb';
+window.PMS_BUILD = 'bb42a9211407';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
