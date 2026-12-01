@@ -1903,7 +1903,9 @@ const NAV = [
     // Material sent back to the vendor (owner's request, 24 Oct 2026).
     { id: 'goods-returns',   label: 'Goods Returns',    icon: '⇧', phase: 7, perm: 'grn.view' },
     { id: 'material-issues', label: 'Material Issues',  icon: '⇪', phase: 7, perm: 'issue.view' },
-    { id: 'transfers',       label: 'Transfers',        icon: '⇆', phase: 7, perm: 'stock.view' }
+    { id: 'transfers',       label: 'Transfers',        icon: '⇆', phase: 7, perm: 'stock.view' },
+    // The inventory reports, in the module they belong to (owner, 1 Dec 2026); still on Commercial › Reports too.
+    { id: 'stock-reports',   label: 'Reports',          icon: '◳', phase: 10, perm: 'report.view' }
   ]},
   { group: 'Commercial', items: [
     { id: 'rar',            label: 'RAR / IPC',      icon: '₨', phase: 8, perm: 'rar.view' },
@@ -2414,7 +2416,7 @@ const ROUTE_SOURCE = {
   'quotations': 'Orders.html', 'purchase-orders': 'Orders.html',
   'vendors': 'JavaScript.html',
   'stock': 'Stock.html', 'stock-items': 'Stock.html', 'goods-receipts': 'Stock.html', 'goods-returns': 'Stock.html',
-  'material-issues': 'Stock.html', 'transfers': 'Stock.html',
+  'material-issues': 'Stock.html', 'transfers': 'Stock.html', 'stock-reports': 'Insights.html',
   'rar': 'Billing.html', 'expenses': 'Costs.html', 'subcontractors': 'Costs.html',
   'cash': 'Treasury.html', 'labour': 'Payroll.html', 'salaries': 'Payroll.html', 'documents': 'Data.html', 'reports': 'Insights.html',
   'management': 'Insights.html', 'notifications': 'Alerts.html',
@@ -9674,7 +9676,7 @@ async function openStockLedger(itemId, roomId) {
   if (can('report.view')) {
     footer.unshift({ label: 'Full ledger (dates, values, print)', onClick: m => {
       m.close();
-      navigate('reports', { id: 'item-ledger', filters: Object.assign({ itemId: itemId }, roomId ? { stockRoomId: roomId } : {}),
+      navigate('stock-reports', { id: 'item-ledger', filters: Object.assign({ itemId: itemId }, roomId ? { stockRoomId: roomId } : {}),
         itemLabel: d.item.ItemCode + ' — ' + d.item.ItemName + (d.item.Unit ? ' (' + d.item.Unit + ')' : '') });
     } });
   }
@@ -19047,9 +19049,13 @@ async function pageReports(root, arg) {
   const projectScope = arg && arg.projectId;
   if (arg && arg.filters) { reportState.filters = Object.assign({}, arg.filters); reportState.itemLabel = arg.itemLabel || ''; }
 
-  const cat = reportState.catalogue || (await api('listReports')).data;
-  reportState.catalogue = cat;
-  reportState.options = cat.filterOptions;
+  const full = reportState.catalogue || (await api('listReports')).data;
+  reportState.catalogue = full;
+  reportState.options = full.filterOptions;
+  // One module's reports only (Inventory › Reports, 1 Dec 2026); the whole list on Commercial › Reports.
+  const only = arg && arg.group;
+  const cat = only ? Object.assign({}, full, { reports: full.reports.filter(r => r.group === only),
+    groups: full.groups.filter(g => g === only) }) : full;
 
   if (!cat.reports.length) {
     root.innerHTML = pageHead('Reports', '') +
@@ -19058,7 +19064,7 @@ async function pageReports(root, arg) {
   }
 
   root.innerHTML =
-    pageHead('Reports', 'Filter first, then read — and export exactly what you filtered') +
+    pageHead(only ? only + ' reports' : 'Reports', 'Filter first, then read — and export exactly what you filtered') +
     `<div class="report-layout">
        <div class="card"><div class="report-list" id="reportList"></div></div>
        <div>
@@ -19563,6 +19569,9 @@ PROJECT_TAB_RENDERERS['reports'] = async function (host, d) {
 };
 
 PAGES['reports'] = pageReports;
+// Inventory › Reports (owner, 1 Dec 2026): the same page, showing only the inventory reports.
+PAGES['stock-reports'] = (root, arg) => pageReports(root, Object.assign({ group: 'Inventory' },
+  arg && typeof arg === 'object' ? arg : {}));
 PAGES['management'] = pageManagement;
 ROUTE_PARENTS['report'] = 'reports';
 </script>
@@ -21249,7 +21258,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'bb42a9211407';
+window.PMS_BUILD = '7bff1246a8ed';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
