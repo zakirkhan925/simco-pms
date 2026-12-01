@@ -9670,6 +9670,14 @@ async function openStockLedger(itemId, roomId) {
     </table></div>`;
 
   const footer = [{ label: 'Close', onClick: m => m.close() }];
+  // The full item ledger (owner, 1 Dec 2026): dates, opening, values, print and Excel, on the Reports page.
+  if (can('report.view')) {
+    footer.unshift({ label: 'Full ledger (dates, values, print)', onClick: m => {
+      m.close();
+      navigate('reports', { id: 'item-ledger', filters: Object.assign({ itemId: itemId }, roomId ? { stockRoomId: roomId } : {}),
+        itemLabel: d.item.ItemCode + ' — ' + d.item.ItemName + (d.item.Unit ? ' (' + d.item.Unit + ')' : '') });
+    } });
+  }
   if (can('stock.adjust') && roomId) {
     footer.unshift({ label: 'Adjust stock', onClick: m => { m.close(); openAdjustmentForm(d, roomId); } });
   }
@@ -19029,6 +19037,7 @@ const reportState = { id: null, filters: {}, data: null, options: null, catalogu
 async function pageReports(root, arg) {
   const preselect = (arg && (arg.id || arg.reportId)) || reportState.id;
   const projectScope = arg && arg.projectId;
+  if (arg && arg.filters) { reportState.filters = Object.assign({}, arg.filters); reportState.itemLabel = arg.itemLabel || ''; }
 
   const cat = reportState.catalogue || (await api('listReports')).data;
   reportState.catalogue = cat;
@@ -19082,8 +19091,8 @@ async function pageReports(root, arg) {
   // The weekly user progress prints as a landscape document (2 Nov 2026): too wide for the screen print.
   document.getElementById('reportPrint').onclick = () => reportState.id === 'statements'
     ? printRecord('STATEMENTS', '', readReportFilters())
-    : reportState.id === 'user-progress'
-      ? printRecord('REPORT', 'user-progress', readReportFilters())
+    : reportState.id === 'user-progress' || reportState.id === 'item-ledger'
+      ? printRecord('REPORT', reportState.id, readReportFilters())
       : window.print();
 
   const first = preselect && cat.reports.some(r => r.id === preselect) ? preselect : cat.reports[0].id;
@@ -19105,6 +19114,8 @@ const FILTER_DEFS = {
                      placeholder: 'All subcontractors' },
   // A store (owner, 21 Nov 2026: the stock movement summary).
   stockRoomId: { label: 'Store', type: 'select', options: o => o.stockRooms || [], placeholder: 'All stores' },
+  // One item, found by typing its code or name (the item ledger, 1 Dec 2026): there are too many for a list.
+  itemId:    { label: 'Item', type: 'item' },
   from:      { label: 'From', type: 'date' },
   to:        { label: 'To', type: 'date' }
 };
@@ -19125,6 +19136,34 @@ async function selectReport(id, projectScope) {
     const field = UI.el('div', { class: 'field' });
     field.appendChild(UI.el('label', { for: 'rf_' + key, text: def.label }));
     let input;
+    if (def.type === 'item') {
+      const hidden = UI.el('input', { type: 'hidden', name: key, id: 'rf_' + key });
+      const box = UI.el('input', { class: 'input', id: 'rf_' + key + '_search', type: 'search', list: 'rf_' + key + '_list',
+        placeholder: 'Type an item code or name', autocomplete: 'off', style: 'min-width:280px' });
+      const list = UI.el('datalist', { id: 'rf_' + key + '_list' });
+      let found = [], timer = null;
+      if (reportState.filters[key]) { hidden.value = reportState.filters[key]; box.value = reportState.itemLabel || reportState.filters[key]; }
+      const labelOf = it => it.ItemCode + ' — ' + it.ItemName + (it.Unit ? ' (' + it.Unit + ')' : '');
+      box.oninput = () => {
+        const hit = found.find(it => labelOf(it) === box.value);
+        if (hit) {
+          hidden.value = hit.ItemID; reportState.itemLabel = box.value;
+          runCurrentReport();
+          return;
+        }
+        clearTimeout(timer);
+        const term = box.value.trim();
+        if (term.length < 2) return;
+        timer = setTimeout(async () => {
+          try { found = (await api('listStockItems', { search: term, pageSize: 40 })).data.rows || []; } catch (e) { found = []; }
+          list.innerHTML = found.map(it => `<option value="${UI.esc(labelOf(it))}"></option>`).join('');
+        }, 250);
+      };
+      field.lastChild.setAttribute('for', 'rf_' + key + '_search');
+      field.appendChild(box); field.appendChild(list); field.appendChild(hidden);
+      bar.appendChild(field);
+      return;
+    }
     if (def.type === 'select') {
       input = UI.el('select', { class: 'input', id: 'rf_' + key, name: key });
       input.appendChild(UI.el('option', { value: '' }, def.placeholder));
@@ -19178,7 +19217,8 @@ function reportCell(col, row) {
     case 'number': return UI.fmt.number(v, 0);
     // A day with nothing in it reads as a dash, as on the owner's weekly sheet.
     case 'count': return v ? UI.fmt.number(v, 0) : '<span class="muted">–</span>';
-    case 'qty': return UI.fmt.number(v, 2);
+    // Blank stays blank: a ledger's brought-forward and closing lines have no in or out (1 Dec 2026).
+    case 'qty': return (v === '' || v === null || v === undefined) ? '' : UI.fmt.number(v, 2);
     case 'percent': return (v === '' || v === null || v === undefined) ? '—' : UI.fmt.percent(v);
     case 'date': return UI.fmt.date(v);
     case 'badge': return UI.badge(v);
@@ -19227,6 +19267,8 @@ function renderReport(d) {
   if (d.rows.length && d.charts && d.charts.length) {
     d.charts.forEach(ch => mount.appendChild(renderReportChart(ch)));
   }
+  // What the report is of (the item ledger's item and store, 1 Dec 2026), above its table.
+  if (d.heading) mount.insertBefore(UI.el('div', { style: 'padding:10px 16px;font-weight:600', text: d.heading }), mount.firstChild);
   document.getElementById('reportMeta').innerHTML =
     `<span>${d.rowCount} row${d.rowCount === 1 ? '' : 's'}</span>` +
     `<span>Run by ${UI.esc(d.generatedBy)}</span>` +
@@ -20528,7 +20570,8 @@ function buildReportPrintHtml(p) {
       .bf{display:block;height:9px;background:#1F5F3F;-webkit-print-color-adjust:exact;print-color-adjust:exact}
       .bv{width:32px;text-align:right}
       .note{font-size:9px;color:#5A6472;margin-top:12px}`,
-    body: table + (charts ? `<div class="charts">${charts}</div>` : '') +
+    body: (d.heading ? `<h2 style="font-size:13px;margin:0 0 8px">${UI.esc(d.heading)}</h2>` : '') +
+      table + (charts ? `<div class="charts">${charts}</div>` : '') +
       (d.note ? `<p class="note">${UI.esc(d.note)}</p>` : '')
   });
 }
@@ -21198,7 +21241,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '53171dafca95';
+window.PMS_BUILD = '54d907284cfb';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
