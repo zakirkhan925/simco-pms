@@ -8738,6 +8738,66 @@ async function loadPurchaseOrders() {
 
 /* ------------------------------------------------------------ PO DETAIL */
 
+/**
+ * Correct the quantity or rate of a line already received (owner, 2 Dec 2026), administrators: the order,
+ * its receipt and the stock are corrected together. The quantity only on a line received in full.
+ */
+function openCorrectReceivedLine(d, line, onDone) {
+  if (!line) return;
+  const full = Math.round(Number(line.ReceivedQty) * 10000) === Math.round(Number(line.OrderedQty) * 10000);
+  const fields = [
+    { name: 'Quantity', label: 'Correct quantity (' + line.Unit + ')', type: 'number', value: line.OrderedQty,
+      hint: full ? 'Ordered and received both become this. Now ' + UI.fmt.number(line.OrderedQty, 3) + '.'
+                 : 'Only part of this line is received: correct its quantity by editing the order.' },
+    { name: 'Rate', label: 'Correct rate', type: 'number', value: line.Rate,
+      hint: 'Before the line discount, which is kept. Now ' + UI.fmt.number(line.Rate) + '.' },
+    { name: 'Reason', label: 'Why', type: 'textarea', span: 2, required: true }
+  ];
+  const body = UI.el('div');
+  body.innerHTML = `<div class="banner banner-warn"><div>
+    <strong>Line ${UI.esc(line.LineNo)} · ${UI.esc(line.ItemName)}</strong>: ${UI.fmt.number(line.OrderedQty, 3)} ${UI.esc(line.Unit)}
+    @ ${UI.fmt.number(line.Rate)} = ${UI.fmt.number(line.Amount)}.<br>
+    The order, its goods receipt and the stock are corrected together, and the change is kept in the audit log.
+    Not possible while a supplier invoice is booked on the receipt: cancel it first.</div></div>`;
+  const form = UI.form(fields, {});
+  body.appendChild(form);
+  const qtyInput = form.querySelector('[name="Quantity"]');
+  const rateInput = form.querySelector('[name="Rate"]');
+  if (!full) qtyInput.disabled = true;
+  const preview = UI.el('div', { class: 'totals-strip mt-8' });
+  body.appendChild(preview);
+  const sym = (App.settings && App.settings.currencySymbol) || 'Rs';
+  // What the line and the order come to, worked out as the server will (the line discount kept).
+  const show = () => {
+    const q = Number(qtyInput.value) || 0, r = Number(rateInput.value) || 0;
+    const gross = q * r, pct = Number(line.DiscountPercent) || 0;
+    const disc = pct ? gross * pct / 100 : Math.min(Number(line.DiscountAmount) || 0, gross);
+    const amount = Math.round((gross - disc) * 100) / 100;
+    const total = Math.round((Number(d.po.Total) + (amount - Number(line.Amount)) * (1 + (Number(d.po.TaxPercent) || 0) / 100)) * 100) / 100;
+    preview.innerHTML = `<div><span>Line amount</span><strong>${UI.fmt.money(line.Amount, sym)} → ${UI.fmt.money(amount, sym)}</strong></div>
+      <div class="grand"><span>Order total</span><strong>${UI.fmt.money(d.po.Total, sym)} → ${UI.fmt.money(total, sym)}</strong></div>`;
+  };
+  form.addEventListener('input', show);
+  show();
+  UI.modal({
+    title: 'Correct received line ' + line.LineNo, body,
+    footer: [
+      { label: 'Cancel', onClick: m => m.close() },
+      { label: 'Correct it', class: 'btn-primary', onClick: async m => {
+          const v = UI.validate(form, fields);
+          if (!v) return;
+          m.busy(true);
+          try {
+            const res = await api('correctReceivedPoLine', line.POItemID,
+              { Quantity: full ? qtyInput.value : '', Rate: rateInput.value, Reason: v.Reason });
+            m.close(); UI.success('Corrected', res.message);
+            if (onDone) onDone();
+          } catch (e) { m.busy(false); UI.error('Not corrected', e.message); }
+        } }
+    ]
+  });
+}
+
 async function pagePurchaseOrderDetail(root, poId) {
   if (!poId) { navigate('purchase-orders'); return; }
   const d = (await api('getPurchaseOrder', poId)).data;
@@ -8800,9 +8860,17 @@ async function pagePurchaseOrderDetail(root, poId) {
       { key: 'NetRate', label: 'Net rate', align: 'right', render: i => UI.fmt.number(i.NetRate) }
     ] : []).concat([
       { key: 'Amount', label: 'Amount', align: 'right', render: i => UI.fmt.number(i.Amount) }
-    ]),
+    ]).concat(d.canCorrectReceived ? [
+      // An administrator corrects a received line's quantity or rate (owner, 2 Dec 2026).
+      { key: 'x', label: '', align: 'right', render: i => Number(i.ReceivedQty) > 0
+        ? `<button class="btn btn-sm" data-correct-line="${UI.esc(i.POItemID)}">Correct</button>` : '' }
+    ] : []),
     rows: d.items,
     empty: UI.emptyState('No lines', 'This order has nothing on it.')
+  });
+  document.querySelectorAll('[data-correct-line]').forEach(b => {
+    b.onclick = () => openCorrectReceivedLine(d, d.items.find(i => i.POItemID === b.dataset.correctLine),
+      () => navigate('purchase-order', poId));
   });
 
   const itemsMount = document.getElementById('poItems');
@@ -21258,7 +21326,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '7bff1246a8ed';
+window.PMS_BUILD = '42f5ce585e79';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
