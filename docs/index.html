@@ -6653,6 +6653,7 @@ async function openDebitNote(noteId, onDone) {
       }
     });
   }});
+  footer.splice(1, 0, { label: 'Print', onClick: () => printRecord('DEBITNOTE', noteId) });
   UI.modal({ title: 'Debit note ' + noteId, size: 'wide', body, footer });
 }
 
@@ -14726,7 +14727,8 @@ async function pageAgreement(root, agreementId) {
         { key: 'x', label: '', align: 'right', render: r =>
             (r.CanDecide ? `<button class="btn btn-sm btn-primary" data-recok="${UI.esc(r.RecoveryNoteID)}">Approve</button>
                <button class="btn btn-sm" data-recno="${UI.esc(r.RecoveryNoteID)}">Reject</button> ` : '') +
-            (r.CanCancel ? `<button class="btn btn-sm btn-ghost" data-reccancel="${UI.esc(r.RecoveryNoteID)}">Cancel</button>` : '') }
+            (r.CanCancel ? `<button class="btn btn-sm btn-ghost" data-reccancel="${UI.esc(r.RecoveryNoteID)}">Cancel</button> ` : '') +
+            `<button class="btn btn-sm" data-recprint="${UI.esc(r.RecoveryNoteID)}">Print</button>` }
       ],
       rows: d.recoveryNotes || [],
       empty: UI.emptyState('No recovery notes', 'Raise one when the subcontractor damages, wastes or delays, with the reason and amount.')
@@ -14735,6 +14737,7 @@ async function pageAgreement(root, agreementId) {
     recHost.querySelectorAll('[data-recbill]').forEach(el => {
       el.onclick = e => { e.preventDefault(); navigate('subbill', el.dataset.recbill); };
     });
+    recHost.querySelectorAll('[data-recprint]').forEach(b => { b.onclick = () => printRecord('SUBRECOVERY', b.dataset.recprint); });
     recHost.querySelectorAll('[data-recok]').forEach(b => { b.onclick = async () => {
       try { UI.success('Approved', (await api('decideSubRecoveryNote', b.dataset.recok, 'APPROVE', '')).message); back(); }
       catch (e) { UI.error('Not approved', e.message); } }; });
@@ -20185,6 +20188,8 @@ const PRINT_TITLES = { PO: 'Purchase order', PR: 'Purchase request', GRN: 'Goods
                        SUPINV: 'Supplier invoice',
                        SUBPAY: 'Subcontractor payment voucher',
                        CASHISSUE: 'Payment voucher',
+                       DEBITNOTE: 'Debit note',
+                       SUBRECOVERY: 'Recovery note',
                        STATEMENTS: 'Statements of account' };
 
 async function printRecord(kind, recordId, options) {
@@ -20410,6 +20415,78 @@ const PRINT_BODIES = {
                   <tr class="total"><td>Outstanding</td><td class="r">${money(d.outstanding)}</td></tr>` : ''}
       </table>
       <p style="margin-top:14px"><strong>Net payable in words:</strong> ${UI.esc(amountInWords(b.NetPayable))}</p>
+      ${printApprovalHistory(d.approvals)}`;
+  },
+
+  /** A vendor's debit note: goods returned, or a recovery for damage, wastage or a penalty (owner, 3 Dec 2026). */
+  DEBITNOTE(p) {
+    const d = p.data, n = d.debitNote, L = p.labels || {};
+    const sym = (p.company && p.company.currency) || 'Rs';
+    const money = x => sym + ' ' + UI.fmt.number(x);
+    const both = (id, name) => UI.esc(id || '—') + (name ? ' — ' + UI.esc(name) : '');
+    const recovery = n.NoteType === 'Recovery';
+    return `
+      ${n.Status === 'Cancelled' ? `<p style="border:1px solid #8C1D18;color:#8C1D18;padding:8px 10px;font-weight:600">
+        CANCELLED${n.CancelReason ? ': ' + UI.esc(n.CancelReason) : ''}</p>` : ''}
+      ${n.Status === 'Pending Approval' ? `<p style="border:1px solid #8a6d00;padding:8px 10px;font-weight:600">
+        Not yet approved: this note does not yet count against the vendor.</p>` : ''}
+      <dl class="kv">
+        <dt>Vendor</dt><dd>${both(n.VendorID, d.vendor && d.vendor.CompanyName)}</dd>
+        <dt>Project</dt><dd>${both(n.ProjectID, L.ProjectID)}</dd>
+        <dt>Date</dt><dd>${UI.esc(UI.fmt.date(n.NoteDate))}</dd>
+        ${n.Reference ? `<dt>Reference</dt><dd>${UI.esc(n.Reference)}</dd>` : ''}
+        <dt>Type</dt><dd>${recovery ? 'Recovery — ' + UI.esc(n.Category || '') : 'Goods returned'}</dd>
+        ${n.POID ? `<dt>Purchase order</dt><dd>${UI.esc(n.POID)}</dd>` : ''}
+        <dt>Status</dt><dd>${UI.esc(n.Status)}</dd>
+        ${n.DecidedBy ? `<dt>Decided by</dt><dd>${both(n.DecidedBy, L.DecidedBy)}${n.DecidedAt ? ' on ' + UI.esc(UI.fmt.date(n.DecidedAt)) : ''}</dd>` : ''}
+      </dl>
+      ${recovery ? `<p><strong>What happened:</strong> ${UI.esc(n.Remarks || '—')}</p>` : (d.returns || []).length ? `<table>
+        <thead><tr><th>Return</th><th>Receipt</th><th>Date</th><th>Reason</th><th class="r">Value</th></tr></thead>
+        <tbody>${d.returns.map(r => `<tr><td>${UI.esc(r.VendorReturnID)}</td><td>${UI.esc(r.GRNID)}</td>
+          <td>${UI.esc(UI.fmt.date(r.ReturnDate))}</td><td>${UI.esc(r.Reason || '')}</td><td class="r">${UI.fmt.number(r.Amount)}</td></tr>`).join('')}</tbody>
+      </table>` : ''}
+      <table class="summary"><tr class="total"><td>Amount debited to the vendor</td><td class="r">${money(n.Amount)}</td></tr></table>
+      <p style="margin-top:14px"><strong>In words:</strong> ${UI.esc(amountInWords(n.Amount))}</p>
+      ${!recovery && n.Remarks ? `<p><strong>Remarks:</strong> ${UI.esc(n.Remarks)}</p>` : ''}
+      ${printApprovalHistory(d.approvals)}`;
+  },
+
+  /** A subcontractor's recovery note, with the bills it was deducted on (owner, 3 Dec 2026). */
+  SUBRECOVERY(p) {
+    const d = p.data, n = d.note, a = d.agreement || {}, s = d.subcontractor || {}, L = p.labels || {};
+    const sym = (p.company && p.company.currency) || 'Rs';
+    const num = x => UI.fmt.number(x), money = x => sym + ' ' + UI.fmt.number(x);
+    const both = (id, name) => UI.esc(id || '—') + (name ? ' — ' + UI.esc(name) : '');
+    const ded = n.Deductions || [];
+    return `
+      ${n.Status === 'Cancelled' ? `<p style="border:1px solid #8C1D18;color:#8C1D18;padding:8px 10px;font-weight:600">
+        CANCELLED${n.CancelReason ? ': ' + UI.esc(n.CancelReason) : ''}</p>` : ''}
+      ${n.Status === 'Pending Approval' ? `<p style="border:1px solid #8a6d00;padding:8px 10px;font-weight:600">
+        Not yet approved: nothing is deducted until it is.</p>` : ''}
+      <dl class="kv">
+        <dt>Subcontractor</dt><dd>${both(s.SubcontractorID, s.CompanyName)}</dd>
+        ${s.CNIC ? `<dt>CNIC</dt><dd>${UI.esc(s.CNIC)}</dd>` : ''}
+        <dt>Agreement</dt><dd>${a.AgreementID ? both(a.AgreementNumber && a.AgreementNumber !== a.AgreementID
+          ? a.AgreementNumber + ' · ' + a.AgreementID : a.AgreementID, a.Scope) : 'Not yet assigned'}</dd>
+        <dt>Project</dt><dd>${both(n.ProjectID, L.ProjectID)}</dd>
+        <dt>Date</dt><dd>${UI.esc(UI.fmt.date(n.NoteDate))}</dd>
+        <dt>Recovery for</dt><dd>${UI.esc(n.Category || '')}</dd>
+        ${n.VendorPaymentID ? `<dt>Paid on his behalf</dt><dd>${UI.esc(n.VendorPaymentID)}</dd>` : ''}
+        <dt>Status</dt><dd>${UI.esc(n.Status)}</dd>
+        ${n.DecidedBy ? `<dt>Decided by</dt><dd>${both(n.DecidedBy, L.DecidedBy)}${n.DecidedAt ? ' on ' + UI.esc(UI.fmt.date(n.DecidedAt)) : ''}</dd>` : ''}
+      </dl>
+      <p><strong>What happened:</strong> ${UI.esc(n.Description || '—')}</p>
+      ${ded.length ? `<table>
+        <thead><tr><th>Deducted on bill</th><th>Bill date</th><th>Bill status</th><th class="r">Amount</th></tr></thead>
+        <tbody>${ded.map(x => `<tr><td>${UI.esc(x.SubBillID)}${x.BillNumber ? ' · ' + UI.esc(x.BillNumber) : ''}</td>
+          <td>${UI.esc(UI.fmt.date(x.BillDate))}</td><td>${UI.esc(x.Status)}${x.Counted ? '' : ' (not yet counted)'}</td>
+          <td class="r">${num(x.Amount)}</td></tr>`).join('')}</tbody></table>` : ''}
+      <table class="summary">
+        <tr class="total"><td>Amount to recover</td><td class="r">${money(n.Amount)}</td></tr>
+        <tr><td>Recovered on approved bills</td><td class="r">${num(n.Recovered)}</td></tr>
+        ${n.Status === 'Approved' ? `<tr class="total"><td>Still to recover</td><td class="r">${money(n.Outstanding)}</td></tr>` : ''}
+      </table>
+      <p style="margin-top:14px"><strong>In words:</strong> ${UI.esc(amountInWords(n.Amount))}</p>
       ${printApprovalHistory(d.approvals)}`;
   },
 
@@ -20900,6 +20977,7 @@ function buildPrintHtml(p) {
         : p.kind === 'CASHREPORT' ? ['Custodian', 'Checked by', 'Approved by']
         : p.kind === 'VENDORSTMT' || p.kind === 'SUBSTMT' ? ['Prepared by', 'Checked by']
         : p.kind === 'SUPINV' || p.kind === 'SUBBILL' ? ['Prepared by', 'Checked by', 'Approved by']
+        : p.kind === 'DEBITNOTE' || p.kind === 'SUBRECOVERY' ? ['Prepared by', 'Approved by', 'Acknowledged by']
         : ['Prepared by', 'Approved by'],
       body: bespoke(p)
     });
@@ -20927,7 +21005,8 @@ function buildPrintHtml(p) {
 const PRINT_REF_FIELD = {
   PO: 'POID', PR: 'PRID', GRN: 'GRNID', ISSUE: 'IssueID', RAR: 'RARID',
   SUBBILL: 'SubBillID', RFQ: 'RFQID', VENDORPAY: 'VendorPaymentID',
-  CASHREPORT: 'CashReportID', SUPINV: 'SupplierInvoiceID', SUBPAY: 'SubPaymentID', CASHISSUE: 'CashTxnID'
+  CASHREPORT: 'CashReportID', SUPINV: 'SupplierInvoiceID', SUBPAY: 'SubPaymentID', CASHISSUE: 'CashTxnID',
+  DEBITNOTE: 'DebitNoteID', SUBRECOVERY: 'RecoveryNoteID'
 };
 
 /** A header value as it should read on paper: dates as dates, amounts with separators. */
@@ -20947,7 +21026,8 @@ function flattenForPrint(p) {
   // printed copies came out with no reference number on them at all.
   // A supplier invoice's payload is the one whose record is d.invoice; other
   // payloads (a voucher, a receipt) carry an invoice beside their own record.
-  const record = (p.kind === 'SUPINV' && d.invoice) || (p.kind === 'SUBPAY' && d.payment) || d.po || d.pr || d.grn || d.issue || d.rar || d.bill ||
+  const record = (p.kind === 'SUPINV' && d.invoice) || (p.kind === 'SUBPAY' && d.payment) ||
+                 (p.kind === 'DEBITNOTE' && d.debitNote) || (p.kind === 'SUBRECOVERY' && d.note) || d.po || d.pr || d.grn || d.issue || d.rar || d.bill ||
                  d.purchaseOrder || d.rfq || d.payment || d.report || d;
   const header = [];
   // Each id shows its name beside it, flags for the screen ("Is Editable") are
@@ -21379,7 +21459,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'b702cd931ad8';
+window.PMS_BUILD = '3473440a8443';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
