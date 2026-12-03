@@ -9722,14 +9722,15 @@ async function openStockLedger(itemId, roomId) {
       <thead><tr><th>When</th><th>Movement</th><th>Reference</th>
         <th class="num">In</th><th class="num">Out</th><th class="num">Rate</th>
         <th class="num">Balance</th><th>By</th></tr></thead>
-      <tbody>${d.transactions.map(t => `<tr>
+      <tbody>${d.transactions.map((t, i) => `<tr>
         <td>${UI.fmt.dateTime(t.TxnDate)}</td>
         <td>${UI.badge(String(t.TxnType).replace(/_/g, ' '), TXN_TONE[t.TxnType])}</td>
         <td>${t.RefID ? `<span class="mono">${UI.esc(t.RefID)}</span>` : '<span class="muted">—</span>'}
           ${t.Remarks ? `<br><span class="muted">${UI.esc(t.Remarks)}</span>` : ''}</td>
         <td class="num">${t.QtyIn ? UI.fmt.number(t.QtyIn, 3) : ''}</td>
         <td class="num">${t.QtyOut ? UI.fmt.number(t.QtyOut, 3) : ''}</td>
-        <td class="num">${UI.fmt.number(t.Rate)}</td>
+        <td class="num">${UI.fmt.number(t.Rate)}${t.CanCorrectRate
+          ? `<br><button class="btn btn-sm btn-ghost" data-fix-rate="${i}">Correct rate</button>` : ''}</td>
         <td class="num"><strong>${UI.fmt.number(t.BalanceAfter, 3)}</strong></td>
         <td>${UI.esc(t.UserName)}</td></tr>`).join('') ||
         `<tr><td colspan="8" class="muted">No movements yet.</td></tr>`}</tbody>
@@ -9751,7 +9752,58 @@ async function openStockLedger(itemId, roomId) {
   if (can('stock.adjust') && roomId) {
     footer.unshift({ label: 'Adjust stock', onClick: m => { m.close(); openAdjustmentForm(d, roomId); } });
   }
-  UI.modal({ title: 'Stock ledger — ' + d.item.ItemCode, size: 'wide', body, footer });
+  const ledger = UI.modal({ title: 'Stock ledger — ' + d.item.ItemCode, size: 'wide', body, footer });
+  body.querySelectorAll('[data-fix-rate]').forEach(btn => {
+    btn.onclick = () => openCorrectOpeningRate(d, d.transactions[Number(btn.dataset.fixRate)], () => {
+      if (ledger && ledger.close) ledger.close();
+      openStockLedger(itemId, roomId);
+    });
+  });
+}
+
+/**
+ * Correct the rate of an opening entry (owner, 3 Dec 2026: "store incharge can rectify the rate").
+ * The store's value is worked out again; transfers still in transit go at the new average.
+ */
+function openCorrectOpeningRate(d, t, onDone) {
+  if (!t) return;
+  const fields = [
+    { name: 'Rate', label: 'Correct rate', type: 'number', required: true, value: t.Rate || '' },
+    { name: 'Reason', label: 'Why', type: 'textarea', span: 2, required: true }
+  ];
+  const body = UI.el('div');
+  body.innerHTML = `<div class="banner banner-warn"><div>
+    <strong>${UI.esc(d.item.ItemCode)}</strong> — ${UI.esc(d.item.ItemName)}: opening ${UI.fmt.number(t.QtyIn, 3)}
+    ${UI.esc(d.item.Unit || '')} @ ${UI.fmt.number(t.Rate)} in ${UI.esc(t.StockRoomName)}.<br>
+    The store's value is worked out again at the new rate, and transfers from it still in transit go at that rate.
+    Issues, and transfers already received, stay as they were booked. The change is kept in the audit log.</div></div>`;
+  const form = UI.form(fields, {});
+  body.appendChild(form);
+  const preview = UI.el('div', { class: 'totals-strip mt-8' });
+  body.appendChild(preview);
+  const show = () => {
+    const r = Number(form.querySelector('[name="Rate"]').value) || 0;
+    preview.innerHTML = `<div><span>Opening value</span><strong>${UI.fmt.number(t.Value)} → ${UI.fmt.number(t.QtyIn * r)}</strong></div>`;
+  };
+  form.addEventListener('input', show);
+  show();
+  UI.modal({
+    title: 'Correct opening rate', body,
+    footer: [
+      { label: 'Cancel', onClick: m => m.close() },
+      { label: 'Correct it', class: 'btn-primary', onClick: async m => {
+          const v = UI.validate(form, fields);
+          if (!v) return;
+          if (!(Number(v.Rate) > 0)) { UI.warn('Check the rate', 'The rate must be more than zero.'); return; }
+          m.busy(true);
+          try {
+            const res = await api('correctOpeningRate', t.TxnID, { Rate: v.Rate, Reason: v.Reason });
+            m.close(); UI.success('Rate corrected', res.message);
+            if (onDone) onDone();
+          } catch (e) { m.busy(false); UI.error('Not corrected', e.message); }
+        } }
+    ]
+  });
 }
 
 /* --------------------------------------------------------------- FORMS */
@@ -10000,6 +10052,7 @@ async function openOpeningStockForm(rooms) {
           const q = tr.querySelector('[data-f="Quantity"]').value;
           const r = tr.querySelector('[data-f="Rate"]').value;
           if (!(Number(q) > 0)) bad = bad || ('Line ' + (i + 1) + ' needs a quantity.');
+          if (!(Number(r) > 0)) bad = bad || ('Line ' + (i + 1) + ' needs its rate: opening stock is valued at it.');
           entries.push({ ItemID: tr.querySelector('[data-f="ItemID"]').value,
                          Quantity: q, Rate: r || 0 });
         });
@@ -21326,7 +21379,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '42f5ce585e79';
+window.PMS_BUILD = 'b702cd931ad8';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
