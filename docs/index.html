@@ -10153,10 +10153,16 @@ function stockLineEditor(host, opts) {
 }
 
 async function openTransferForm(rooms) {
-  let items = [];
-  try { items = (await api('listStock', { pageSize: 1000, inStockOnly: true })).data.rows; }
+  // The sending store's stock, loaded when it is picked (5 Dec 2026): one company-wide list is
+  // capped at 1,000 lines by the server, and 804 already hold stock.
+  const byRoom = {};
+  const loadRoom = async id => {
+    if (id && !byRoom[id]) byRoom[id] = (await api('listStock', { stockRoomId: id, pageSize: 1000, inStockOnly: true })).data.rows;
+  };
+  const sendable = workableRooms(rooms);
+  if (!sendable.length) { UI.warn('No store', 'You do not work in any store.'); return; }
+  try { await loadRoom(sendable[0].StockRoomID); }
   catch (e) { UI.error('Could not load stock', e.message); return; }
-  if (items.length === 0) { UI.warn('Nothing to transfer', 'No store holds any stock.'); return; }
   // Any active store may be sent to (owner, 28 Nov 2026); an older server sends no list: the user's own.
   let targets = rooms;
   try {
@@ -10183,8 +10189,14 @@ async function openTransferForm(rooms) {
   const pickTo = () => { if (toSel.value === fromSel.value) { const o = targets.find(r => r.StockRoomID !== fromSel.value); if (o) toSel.value = o.StockRoomID; } };
   pickTo();
   const ed = stockLineEditor(linesHost, { label: 'Quantity to move',
-    itemsFor: id => items.filter(i => i.StockRoomID === id) });
-  fromSel.onchange = () => { ed.setRoom(fromSel.value); pickTo(); };
+    itemsFor: id => (byRoom[id] || []).filter(i => i.StockRoomID === id) });
+  fromSel.onchange = async () => {
+    const id = fromSel.value;
+    pickTo();
+    try { await loadRoom(id); } catch (e) { UI.error('Could not load stock', e.message); }
+    if (fromSel.value === id) ed.setRoom(id);
+  };
+  try { await loadRoom(fromSel.value); } catch (e) { UI.error('Could not load stock', e.message); return; }
   ed.setRoom(fromSel.value);
 
   UI.modal({
@@ -10230,9 +10242,12 @@ async function openAdjustmentSheet(rooms, roomId) {
   rooms = workableRooms(rooms);
   if (!rooms.length) { UI.warn('No store', 'You do not work in any store.'); return; }
   if (roomId && !rooms.some(r => r.StockRoomID === roomId)) roomId = '';
-  let items = [];
-  try { items = (await api('listStock', { pageSize: 1000 })).data.rows; }
-  catch (e) { UI.error('Could not load stock', e.message); return; }
+  // The store's own lines, loaded when it is picked (5 Dec 2026): one company-wide list is capped
+  // at 1,000 lines by the server, and there were 937.
+  const byRoom = {};
+  const loadRoom = async id => {
+    if (id && !byRoom[id]) byRoom[id] = (await api('listStock', { stockRoomId: id, pageSize: 1000 })).data.rows;
+  };
   const reasons = (App.enums && App.enums.STOCK_WRITEOFF_REASONS) ||
     ['Breakage', 'Expired', 'Weather damage', 'Handling damage', 'Theft / lost', 'Site wastage', 'Other'];
   const fields = [
@@ -10261,11 +10276,16 @@ async function openAdjustmentSheet(rooms, roomId) {
     const count = kindSel.value === 'Adjustment';
     rcRow.style.display = count ? 'none' : '';
     ed = stockLineEditor(linesHost, { label: count ? 'Counted quantity' : 'Quantity written off', withReason: !count, reasons,
-      itemsFor: id => items.filter(i => i.StockRoomID === id && (count || Number(i.Closing) > 0)) });
+      itemsFor: id => (byRoom[id] || []).filter(i => i.StockRoomID === id && (count || Number(i.Closing) > 0)) });
     ed.setRoom(roomSel.value);
   };
-  roomSel.onchange = () => ed.setRoom(roomSel.value);
+  roomSel.onchange = async () => {
+    const id = roomSel.value;
+    try { await loadRoom(id); } catch (e) { UI.error('Could not load stock', e.message); }
+    if (roomSel.value === id) ed.setRoom(id);
+  };
   kindSel.onchange = build;
+  try { await loadRoom(roomSel.value); } catch (e) { UI.error('Could not load stock', e.message); return; }
   build();
 
   UI.modal({
@@ -11171,10 +11191,17 @@ async function openIssueForm() {
     projects = (await api('listProjects', { pageSize: 200, includeMetrics: false })).data.rows
       .filter(p => !p.IsClosed);
     rooms = workableRooms((await api('listStockRooms', { activeOnly: true })).data.rows);
-    stock = (await api('listStock', { pageSize: 500, inStockOnly: true })).data.rows;
   } catch (e) { UI.error('Could not load', e.message); return; }
   if (!projects.length) { UI.warn('No open projects'); return; }
-  if (!stock.length) { UI.warn('Nothing in stock', 'There is nothing to issue.'); return; }
+  if (!rooms.length) { UI.warn('No store', 'You do not work in any store.'); return; }
+  // The chosen store's stock only, loaded when the store is picked (5 Dec 2026): a company-wide
+  // list of the first 500 lines left out items late in the code order once there were 804.
+  const stockCache = {};
+  async function loadRoom(id) {
+    if (!id) return [];
+    if (!stockCache[id]) stockCache[id] = (await api('listStock', { stockRoomId: id, pageSize: 1000, inStockOnly: true })).data.rows;
+    return stockCache[id];
+  }
 
   const fields = [
     { name: 'ProjectID', label: 'Issue to project', type: 'select', required: true,
@@ -11215,7 +11242,9 @@ async function openIssueForm() {
       const available = opt ? Number(opt.dataset.available || 0) : 0;
       const rate = opt ? Number(opt.dataset.rate || 0) : 0;
       const q = Number(tr.querySelector('[data-f="Quantity"]').value) || 0;
-      tr.querySelector('[data-available]').textContent = UI.fmt.number(available, 3);
+      // td[...]: the item's <option>s carry data-available too and come first in the row (5 Dec 2026:
+      // a bare [data-available] wrote the figure over the first option and left this cell at 0).
+      tr.querySelector('td[data-available]').textContent = UI.fmt.number(available, 3);
       tr.querySelector('[data-value]').textContent = UI.fmt.number(q * rate);
       // Flag the shortfall in the form: the server refuses it anyway, but the
       // storekeeper should not have to submit to find out.
@@ -11258,8 +11287,21 @@ async function openIssueForm() {
     recalc();
   }
 
-  roomSel.onchange = () => { tbody.innerHTML = ''; addRow(); };
+  roomSel.onchange = async () => {
+    const id = roomSel.value;
+    tbody.innerHTML = '';
+    stock = [];
+    let rows = [];
+    try { rows = await loadRoom(id); }
+    catch (e) { UI.error('Could not load stock', e.message); }
+    if (roomSel.value !== id) return;   // another store was picked meanwhile
+    stock = rows;
+    recalc();
+    addRow();
+  };
   wrap.querySelector('#addIssueRow').onclick = addRow;
+  try { stock = await loadRoom(roomSel.value); }
+  catch (e) { UI.error('Could not load stock', e.message); return; }
   addRow();
 
   UI.modal({
@@ -21459,7 +21501,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '3473440a8443';
+window.PMS_BUILD = '8d9618cd601e';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
