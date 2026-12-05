@@ -16013,9 +16013,12 @@ async function pageCash(root) {
   root.innerHTML = pageHead('Working cash', 'Site floats, what is in them and what has been spent',
     `<button class="btn" id="cashReportsBtn">Period reports</button>
      <button class="btn btn-primary hidden" id="newFloatBtn">+ New float</button>`) +
-    `<div class="stat-grid" id="cashTotals" style="margin-bottom:16px"></div>
+    `<div id="cashWaiting" style="margin-bottom:20px"></div>
+     <div class="stat-grid" id="cashTotals" style="margin-bottom:16px"></div>
      <div class="card"><div id="cashTable"></div></div>`;
   document.getElementById('cashReportsBtn').onclick = () => navigate('cash-reports');
+  // Period reports waiting on this user, as Subcontractors shows its bills (owner, 5 Dec 2026).
+  approvalBox(document.getElementById('cashWaiting'), ['cash']);
   await loadCashAccounts();
 }
 
@@ -21509,7 +21512,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '6c17ed4d3932';
+window.PMS_BUILD = '12db9e24b083';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
