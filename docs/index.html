@@ -1093,7 +1093,15 @@ const UI = (() => {
       footer: [
         { label: 'Cancel', onClick: m => m.close() },
         { label: confirmLabel, class: danger ? 'btn-danger' : 'btn-primary',
-          onClick: async m => { m.busy(true); try { await onConfirm(m); } finally { m.busy(false); } } }
+          onClick: async m => {
+            m.busy(true);
+            try {
+              await onConfirm(m);
+              // A handler that does not take the dialog cannot close it, so it is closed here once the
+              // action has run; left open, it sat over the reloaded screen asking again (5 Dec 2026, SAL-00009).
+              if (onConfirm.length === 0) m.close();
+            } finally { m.busy(false); }
+          } }
       ]
     });
   }
@@ -21501,7 +21509,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '8d9618cd601e';
+window.PMS_BUILD = '6c17ed4d3932';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
