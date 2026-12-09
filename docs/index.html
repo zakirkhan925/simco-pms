@@ -1921,7 +1921,7 @@ const NAV = [
     { id: 'subcontractors', label: 'Subcontractors', icon: '⚒', phase: 9, perm: 'subcontract.view' },
     { id: 'cash',           label: 'Working Cash',   icon: '⛁', phase: 13, perm: 'cash.view' },
     // Every BPV / CPV in one place (owner, 9 Dec 2026): shown to whoever can see any of its three sources.
-    { id: 'vouchers',       label: 'Payment Vouchers', icon: '▤', phase: 9, perm: ['vendor.ledger', 'subcontract.view', 'cash.view'] },
+    { id: 'vouchers',       label: 'Payment Vouchers', icon: '▤', phase: 9, perm: ['vendor.ledger', 'subcontract.view', 'cash.view', 'salary.view', 'labour.view'] },
     // Tax withheld and its FBR deposits (owner, 23 Nov 2026).
     { id: 'tax-withheld',   label: 'Tax Withheld',   icon: '%', phase: 9, perm: 'tax.view' },
     { id: 'documents',      label: 'Documents',      icon: '❑', phase: 11, perm: 'project.view' },
@@ -17709,6 +17709,8 @@ async function payrollSheetPage(root, K, id) {
          <div class="flex gap-8" id="psTools"></div></div>
        <div style="overflow-x:auto"><table class="table" id="psGrid" style="min-width:${K.kind === 'LABOUR' ? 1250 : 1300}px"></table></div>
      </div>
+     ${(d.payments || []).length ? `<div class="card" style="margin-bottom:16px">
+       <div class="card-head"><h3>Payments</h3></div><div id="psPayments"></div></div>` : ''}
      <div class="grid-2">
        <div class="card"><div class="card-head"><h3>Advances not on any register</h3></div><div id="psUnlinked"></div></div>
        <div class="card"><div class="card-head"><h3>History</h3></div><div id="psHistory"></div></div>
@@ -17842,6 +17844,24 @@ async function payrollSheetPage(root, K, id) {
       navigate(K.detail, id);
     });
   });
+  // Each payment of the sheet prints its BPV / CPV (9 Dec 2026).
+  if ((d.payments || []).length) {
+    UI.table(document.getElementById('psPayments'), {
+      columns: [
+        { key: 'VoucherID', label: 'Voucher', render: r => `<strong class="mono">${UI.esc(voucherNumber(
+            r.BankAccount || (r.Method && r.Method !== 'Cash (working float)') ? 'BPV' : 'CPV', r.Date, r.VoucherID))}</strong>` },
+        { key: 'Date', label: 'Paid on', render: r => UI.esc(UI.fmt.date(r.Date)) },
+        { key: 'BankAccount', label: 'Paid from', render: r => UI.esc(r.BankAccount || r.FloatName || r.Method || '') +
+            (r.Reference ? `<br><span class="muted">${UI.esc(r.Method && r.Method !== 'Cash (working float)' ? r.Method + ' ' : '')}${UI.esc(r.Reference)}</span>` : '') },
+        { key: 'People', label: 'People', align: 'right' },
+        { key: 'Amount', label: 'Amount', align: 'right', render: r => `<strong>${cash(r.Amount)}</strong>` },
+        { key: 'act', label: '', align: 'right', width: '120px', render: r =>
+            `<div class="row-actions"><button class="btn btn-sm" data-payvoucher="${UI.esc(r.PrintID)}">Print voucher</button></div>` }
+      ],
+      rows: d.payments
+    });
+    document.querySelectorAll('[data-payvoucher]').forEach(b => { b.onclick = () => printRecord('PAYROLLPAY', b.dataset.payvoucher); });
+  }
   UI.table(document.getElementById('psHistory'), {
     columns: [
       { key: 'ActionAt', label: 'When', render: r => UI.fmt.date(r.ActionAt) },
@@ -20903,6 +20923,14 @@ function paymentVoucherHtml(p) {
       (d.agreement ? ' (' + d.agreement.AgreementID + (d.agreement.Scope ? ' — ' + d.agreement.Scope : '') + ')' : '') +
       (pay.Remarks ? ' — ' + pay.Remarks : '');
     reversed = !!pay.IsReversed || pay.Status === 'Reversed';
+  } else if (k === 'PAYROLLPAY') {
+    // A labour or salary sheet paid (9 Dec 2026): one cheque or one float payment, the people it paid listed below.
+    pay = d.payment || {}; id = pay.VoucherID; date = pay.Date;
+    const salary = pay.Kind === 'SALARY';
+    payee = (salary ? 'Staff salaries' : 'Labour wages') + ' — ' + (pay.MonthLabel || '');
+    gross = Number(pay.Amount) || 0; method = pay.Method || '';
+    desc = (salary ? 'Salary sheet ' : 'Labour sheet ') + pay.SheetID + ', ' + (pay.MonthLabel || '') + ': ' +
+      pay.People + (pay.People === 1 ? ' person' : ' people') + ' paid';
   } else {
     pay = d.transaction || {}; id = pay.CashTxnID; date = pay.TxnDate;
     const a = d.account || {};
@@ -21015,6 +21043,13 @@ ${reversed ? `<div class="rev">REVERSED${pay.ReversedAt ? ' on ' + e(day(pay.Rev
           <td class="under" style="border-bottom:none;border-right:none">Date</td></tr></table>
   </td></tr>
 </table>
+${k === 'PAYROLLPAY' && (pay.Lines || []).length ? `<table class="v" style="margin-top:10px">
+  <tr><th style="width:6%">#</th><th style="text-align:left">Paid to</th><th style="width:20%">CNIC</th>
+      <th style="width:22%;text-align:left">${pay.Kind === 'SALARY' ? 'Designation' : 'Trade'}</th><th style="width:16%">Net paid</th></tr>
+  ${pay.Lines.map((l, i) => `<tr><td style="text-align:center">${i + 1}</td><td>${e(l.Name)}</td><td style="text-align:center">${e(l.CNIC)}</td>
+      <td>${e(l.Designation)}</td><td class="num">${n2(l.Net)}</td></tr>`).join('')}
+  <tr class="tot"><td></td><td colspan="3" class="num">TOTAL</td><td class="num">${n2(gross)}</td></tr>
+</table>` : ''}
 <p class="muted">PMS ${e(id || '')}${grp ? ' (one cheque: ' + e(grp.lines.map(l => l.VendorPaymentID).join(', ')) + ')' : ''}${pay.Method ? ' · ' + e(pay.Method) : ''} · Printed by ${e((App.user && App.user.Name) || 'unknown')} on ${e(printedAt)}</p>
 </body></html>`;
 }
@@ -21022,7 +21057,7 @@ ${reversed ? `<div class="rev">REVERSED${pay.ReversedAt ? ' on ' + e(day(pay.Rev
 function buildPrintHtml(p) {
   if (p.kind === 'STATEMENTS') return buildStatementsHtml(p);
   // Payment vouchers in the accounts' BPV / CPV format (14 Nov 2026).
-  if (p.kind === 'VENDORPAY' || p.kind === 'SUBPAY' || p.kind === 'CASHISSUE') return paymentVoucherHtml(p);
+  if (p.kind === 'VENDORPAY' || p.kind === 'SUBPAY' || p.kind === 'CASHISSUE' || p.kind === 'PAYROLLPAY') return paymentVoucherHtml(p);
   if (p.kind === 'REPORT') return buildReportPrintHtml(p);
   const c = p.company;
   const title = PRINT_TITLES[p.kind] || 'Document';
@@ -21131,7 +21166,8 @@ PROJECT_TAB_RENDERERS['documents'] = async function (host, d) {
  * ======================================================================== */
 const pvState = { from: '', to: '', projectId: '', source: '', type: '', bank: '', search: '', hideReversed: false,
                   page: 1, pageSize: 50 };
-const PV_SOURCE_LABEL = { vendor: 'Vendor payments', subcontractor: 'Subcontractor payments', cash: 'Cash issued to floats' };
+const PV_SOURCE_LABEL = { vendor: 'Vendor payments', subcontractor: 'Subcontractor payments', cash: 'Cash issued to floats',
+  payroll: 'Labour and salary sheets' };
 
 async function pagePaymentVouchers(root) {
   const projects = (await api('listProjects', { pageSize: 200 })).data.rows;
@@ -21651,7 +21687,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '38706d8268e4';
+window.PMS_BUILD = '11b9846bdb47';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
