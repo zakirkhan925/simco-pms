@@ -1920,6 +1920,8 @@ const NAV = [
     { id: 'expenses',       label: 'Expenses',       icon: '◎', phase: 9, perm: 'expense.view' },
     { id: 'subcontractors', label: 'Subcontractors', icon: '⚒', phase: 9, perm: 'subcontract.view' },
     { id: 'cash',           label: 'Working Cash',   icon: '⛁', phase: 13, perm: 'cash.view' },
+    // Every BPV / CPV in one place (owner, 9 Dec 2026): shown to whoever can see any of its three sources.
+    { id: 'vouchers',       label: 'Payment Vouchers', icon: '▤', phase: 9, perm: ['vendor.ledger', 'subcontract.view', 'cash.view'] },
     // Tax withheld and its FBR deposits (owner, 23 Nov 2026).
     { id: 'tax-withheld',   label: 'Tax Withheld',   icon: '%', phase: 9, perm: 'tax.view' },
     { id: 'documents',      label: 'Documents',      icon: '❑', phase: 11, perm: 'project.view' },
@@ -2165,7 +2167,7 @@ function renderShell() {
 
 function visibleModules() {
   return NAV
-    .map(group => ({ name: group.group, items: group.items.filter(i => can(i.perm)) }))
+    .map(group => ({ name: group.group, items: group.items.filter(i => Array.isArray(i.perm) ? i.perm.some(can) : can(i.perm)) }))
     .filter(m => m.items.length);
 }
 
@@ -20844,6 +20846,12 @@ function buildReportPrintHtml(p) {
   });
 }
 
+/** BPV/DEC/2026/SPY-000387: the voucher's number, the same on the printed voucher and in the register. */
+function voucherNumber(type, date, id) {
+  const t = date ? new Date(String(date).slice(0, 10) + 'T00:00:00') : null;
+  return type + '/' + (t && !isNaN(t) ? t.toLocaleString('en-GB', { month: 'short' }).toUpperCase() + '/' + t.getFullYear() : '') + '/' + (id || '');
+}
+
 /**
  * The payment voucher in the accounts' own format (owner's request, 14 Nov 2026):
  * the Bank Payment Voucher (BPV) they kept in Excel for the CFO to post in
@@ -20911,8 +20919,7 @@ function paymentVoucherHtml(p) {
   const creditGl = pay.BankAccount || (fromFloat ? floatName : byBank ? 'Bank' : 'Cash in hand');
   const type = byBank ? 'BPV' : 'CPV';
   const title = byBank ? 'Bank Payment Voucher (BPV)' : 'Cash Payment Voucher (CPV)';
-  const t = date ? new Date(String(date).slice(0, 10) + 'T00:00:00') : null;
-  const voucherNo = type + '/' + (t && !isNaN(t) ? t.toLocaleString('en-GB', { month: 'short' }).toUpperCase() + '/' + t.getFullYear() : '') + '/' + (id || '');
+  const voucherNo = voucherNumber(type, date, id);
   const net = Math.round((gross - tax) * 100) / 100;
   // Who recorded the payment, and the payee's contact person (14 Nov 2026). An older server sends
   // neither; its subcontractor labels are the bill's, so leave Prepared by blank rather than wrong.
@@ -21116,7 +21123,139 @@ PROJECT_TAB_RENDERERS['documents'] = async function (host, d) {
   await pageDocuments(host, { projectId: d.project.ProjectID });
 };
 
+/* ==========================================================================
+ * Payment vouchers (owner, 9 Dec 2026: "can i see some where all voucher history").
+ * A voucher is printed from its payment; this lists every payment that prints one
+ * (vendor payments, subcontractor payments and advances, cash issued to a float),
+ * newest first, each with its voucher number and a button to print it again.
+ * ======================================================================== */
+const pvState = { from: '', to: '', projectId: '', source: '', type: '', bank: '', search: '', hideReversed: false,
+                  page: 1, pageSize: 50 };
+const PV_SOURCE_LABEL = { vendor: 'Vendor payments', subcontractor: 'Subcontractor payments', cash: 'Cash issued to floats' };
+
+async function pagePaymentVouchers(root) {
+  const projects = (await api('listProjects', { pageSize: 200 })).data.rows;
+  root.innerHTML =
+    pageHead('Payment vouchers', 'Every bank and cash payment voucher, from every payment that prints one',
+      `<button class="btn" id="pvExport">Export CSV</button>`) +
+    `<div id="pvSummary" class="stat-grid" style="margin-bottom:16px"></div>
+     <div class="card">
+       <div class="card-head">
+         <div class="filters">
+           <div class="field"><label for="pvSearch">Search</label>
+             <input class="input" id="pvSearch" placeholder="Payee, payment no, cheque, description" value="${UI.esc(pvState.search)}"></div>
+           <div class="field"><label for="pvFrom">From</label><input class="input" type="date" id="pvFrom" value="${UI.esc(pvState.from)}"></div>
+           <div class="field"><label for="pvTo">To</label><input class="input" type="date" id="pvTo" value="${UI.esc(pvState.to)}"></div>
+           <div class="field"><label for="pvProject">Project</label>
+             <select class="input" id="pvProject"><option value="">All projects</option>
+               ${projects.map(p => `<option value="${UI.esc(p.ProjectID)}"${p.ProjectID === pvState.projectId ? ' selected' : ''}>${UI.esc(p.ProjectName)}</option>`).join('')}
+             </select></div>
+           <div class="field"><label for="pvSource">Paid to</label><select class="input" id="pvSource"></select></div>
+           <div class="field"><label for="pvType">Voucher</label>
+             <select class="input" id="pvType">
+               <option value="">BPV and CPV</option>
+               <option value="BPV"${pvState.type === 'BPV' ? ' selected' : ''}>BPV (bank)</option>
+               <option value="CPV"${pvState.type === 'CPV' ? ' selected' : ''}>CPV (cash)</option>
+             </select></div>
+           <div class="field"><label for="pvBank">Bank</label><select class="input" id="pvBank"></select></div>
+           <div class="field"><label>&nbsp;</label>
+             <label class="checkbox"><input type="checkbox" id="pvHideRev"${pvState.hideReversed ? ' checked' : ''}> Hide reversed</label></div>
+           <button class="btn" id="pvReset">Reset</button>
+         </div>
+       </div>
+       <div id="pvTable">${UI.loadingState()}</div>
+       <div id="pvPager"></div>
+     </div>`;
+
+  const opts = extra => Object.assign({ from: pvState.from, to: pvState.to, projectId: pvState.projectId, source: pvState.source,
+    type: pvState.type, bank: pvState.bank, search: pvState.search, hideReversed: pvState.hideReversed,
+    page: pvState.page, pageSize: pvState.pageSize }, extra || {});
+
+  const load = async () => {
+    const host = document.getElementById('pvTable');
+    if (!host) return;
+    host.innerHTML = UI.loadingState();
+    let d;
+    try { d = (await api('listPaymentVouchers', opts())).data; }
+    catch (e) { host.innerHTML = UI.emptyState('Could not load the vouchers', e.message); return; }
+    if (!host.isConnected) return;
+
+    const srcSel = document.getElementById('pvSource');
+    srcSel.innerHTML = '<option value="">Everyone</option>' + (d.sources || []).map(s =>
+      `<option value="${s}"${s === pvState.source ? ' selected' : ''}>${UI.esc(PV_SOURCE_LABEL[s] || s)}</option>`).join('');
+    const bankSel = document.getElementById('pvBank');
+    const banks = (d.banks || []).slice();
+    if (pvState.bank && banks.indexOf(pvState.bank) === -1) banks.unshift(pvState.bank);
+    bankSel.innerHTML = '<option value="">All banks</option>' + banks.map(b =>
+      `<option${b === pvState.bank ? ' selected' : ''}>${UI.esc(b)}</option>`).join('');
+
+    const t = d.totals || {};
+    document.getElementById('pvSummary').innerHTML =
+      statTile('Vouchers', UI.fmt.number(t.count || 0), t.reversed ? t.reversed + ' reversed, not in the totals' : 'matching the filters') +
+      statTile('Paid out', cash(t.netPaid || 0), 'net of tax withheld') +
+      statTile('Bank (BPV)', cash(t.bpvNet || 0), (t.bpv || 0) + ' voucher(s)') +
+      statTile('Cash (CPV)', cash(t.cpvNet || 0), (t.cpv || 0) + ' voucher(s)');
+
+    UI.table(host, {
+      rows: d.rows,
+      empty: UI.emptyState('No vouchers match', 'Change the dates or filters.'),
+      columns: [
+        { key: 'VoucherNo', label: 'Voucher', render: r =>
+            `<strong class="mono">${UI.esc(voucherNumber(r.Type, r.Date, r.Ref))}</strong>` +
+            (r.Reversed ? ' ' + UI.badge('Reversed', 'red') : '') +
+            `<br><span class="muted">${UI.esc(UI.fmt.date(r.Date))} · ${UI.esc(r.Source)}</span>` },
+        { key: 'PayTo', label: 'Pay to', render: r => `<strong>${UI.esc(r.PayTo)}</strong><br><span class="muted">${UI.esc(r.Description)}</span>` },
+        { key: 'ProjectName', label: 'Project' },
+        { key: 'BankAccount', label: 'Paid from', render: r =>
+            UI.esc(r.BankAccount || r.Method || '—') + (r.Reference ? `<br><span class="muted">${UI.esc(r.Reference)}</span>` : '') },
+        { key: 'NetPaid', label: 'Amount', align: 'right', render: r => {
+            const v = r.Reversed ? `<s class="muted">${cash(r.NetPaid)}</s>` : `<strong>${cash(r.NetPaid)}</strong>`;
+            return v + (r.TaxWithheld ? `<br><span class="muted">tax ${cash(r.TaxWithheld)}</span>` : ''); } },
+        { key: 'PreparedBy', label: 'Prepared by' },
+        { key: 'actions', label: '', align: 'right', width: '80px', render: r =>
+            `<div class="row-actions"><button class="btn btn-sm" data-pvprint="${UI.esc(r.Kind)}|${UI.esc(r.PrintID)}">Print</button></div>` }
+      ]
+    });
+    host.querySelectorAll('[data-pvprint]').forEach(b => {
+      b.onclick = () => { const [k, id] = b.dataset.pvprint.split('|'); printRecord(k, id); };
+    });
+    UI.pager(document.getElementById('pvPager'), {
+      page: d.page, totalPages: d.totalPages, total: d.total, pageSize: d.pageSize,
+      onPage: p => { pvState.page = p; load(); },
+      onPageSize: n => { pvState.pageSize = n; pvState.page = 1; load(); }
+    });
+  };
+
+  const refilter = () => { pvState.page = 1; load(); };
+  let debounce;
+  document.getElementById('pvSearch').oninput = e => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => { pvState.search = e.target.value; refilter(); }, 300);
+  };
+  [['pvFrom', 'from'], ['pvTo', 'to'], ['pvProject', 'projectId'], ['pvSource', 'source'], ['pvType', 'type'], ['pvBank', 'bank']]
+    .forEach(([id, key]) => { document.getElementById(id).onchange = e => { pvState[key] = e.target.value; refilter(); }; });
+  document.getElementById('pvHideRev').onchange = e => { pvState.hideReversed = e.target.checked; refilter(); };
+  document.getElementById('pvReset').onclick = () => {
+    Object.assign(pvState, { from: '', to: '', projectId: '', source: '', type: '', bank: '', search: '', hideReversed: false, page: 1 });
+    pagePaymentVouchers(root);
+  };
+  document.getElementById('pvExport').onclick = async () => {
+    let d;
+    try { d = (await api('listPaymentVouchers', opts({ all: true }))).data; }
+    catch (e) { UI.error('Could not export', e.message); return; }
+    const q = v => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
+    const head = ['Voucher no', 'Type', 'Date', 'Source', 'Payment no', 'Pay to', 'Description', 'Project', 'Method', 'Bank',
+                  'Cheque / reference', 'Amount', 'Tax withheld', 'Net paid', 'Prepared by', 'Reversed'];
+    const lines = d.rows.map(r => [voucherNumber(r.Type, r.Date, r.Ref), r.Type, r.Date, r.Source, r.Ref, r.PayTo, r.Description,
+      r.ProjectName, r.Method, r.BankAccount, r.Reference, r.Amount, r.TaxWithheld, r.NetPaid, r.PreparedBy,
+      r.Reversed ? 'Yes' : ''].map(q).join(','));
+    downloadCsv('Payment vouchers.csv', [head.map(q).join(',')].concat(lines).join('\r\n'));
+  };
+  await load();
+}
+
 PAGES['documents'] = pageDocuments;
+PAGES['vouchers'] = pagePaymentVouchers;
 PAGES['data'] = pageImportExport;
 </script>
 
@@ -21512,7 +21651,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '12db9e24b083';
+window.PMS_BUILD = '38706d8268e4';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
