@@ -9499,6 +9499,22 @@ const TXN_TONE = { OPENING: 'grey', RECEIPT: 'green', RETURN: 'green', TRANSFER_
                    RECEIPT_REVERSAL: 'red', VENDOR_RETURN: 'red', VENDOR_RETURN_CANCEL: 'grey', TRANSFER_IN_REVERSAL: 'red' };
 const qty = (v, u) => UI.fmt.number(v, 3) + (u ? ' ' + UI.esc(u) : '');
 
+// UPVC pipe is kept in Rft but handled on site in 13 ft lengths (owner's
+// request, 11 Dec 2026). Shown beside the Rft only; nothing stored changes.
+const PIPE_LENGTH_FT = 13;
+const isPipeInRft = r => String(r.Unit || '').toLowerCase() === 'rft' &&
+  /^upvc pipes/i.test(String(r.Category || '')) && /pipe/i.test(String(r.ItemName || ''));
+function pipeLengths(r, q) {
+  if (!isPipeInRft(r)) return '';
+  const ft = Math.round(Number(q || 0) * 1000) / 1000;
+  const whole = Math.floor((ft + 1e-9) / PIPE_LENGTH_FT);
+  const rest = Math.round((ft - whole * PIPE_LENGTH_FT) * 1000) / 1000;
+  const parts = [];
+  if (whole) parts.push(UI.fmt.number(whole) + (whole === 1 ? ' length' : ' lengths'));
+  if (rest > 0) parts.push(UI.fmt.number(rest, 3) + ' ft');
+  return parts.length ? parts.join(' + ') : '0 lengths';
+}
+
 /* ================================================================== STOCK */
 
 async function pageStock(root, arg) {
@@ -9688,9 +9704,11 @@ async function loadStock() {
           r.Adjusted ? UI.fmt.number(r.Adjusted, 3) : '<span class="muted">—</span>' },
         { key: 'Closing', label: 'Closing', align: 'right', render: r =>
           `<strong>${qty(r.Closing, r.Unit)}</strong>` +
+          (isPipeInRft(r) ? `<br><span class="muted">${UI.esc(pipeLengths(r, r.Closing))}</span>` : '') +
           (r.BelowMinimum ? '<br>' + UI.badge('Below min', 'red') : '') },
         { key: 'Value', label: 'Value', align: 'right', render: r =>
-          `${money(r.Value)}<br><span class="muted">@ ${UI.fmt.number(r.AvgRate)}</span>` }
+          `${money(r.Value)}<br><span class="muted">@ ${UI.fmt.number(r.AvgRate)}</span>` +
+          (isPipeInRft(r) ? `<br><span class="muted">${UI.fmt.number(Number(r.AvgRate || 0) * PIPE_LENGTH_FT)} / length</span>` : '') }
       ],
       rows: d.rows,
       empty: UI.emptyState('No stock yet',
@@ -21687,7 +21705,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '11b9846bdb47';
+window.PMS_BUILD = 'a4f6c71ab1a1';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
