@@ -9502,8 +9502,10 @@ const qty = (v, u) => UI.fmt.number(v, 3) + (u ? ' ' + UI.esc(u) : '');
 // UPVC pipe is kept in Rft but handled on site in 13 ft lengths (owner's
 // request, 11 Dec 2026). Shown beside the Rft only; nothing stored changes.
 const PIPE_LENGTH_FT = 13;
-const isPipeInRft = r => String(r.Unit || '').toLowerCase() === 'rft' &&
-  /^upvc pipes/i.test(String(r.Category || '')) && /pipe/i.test(String(r.ItemName || ''));
+// Rows without a category (transfer lines, for the gate pass) go by the name: UPVC / PVC pipe,
+// never CPVC (all 45 UPVC pipes in Rft are named so, 11 Dec 2026).
+const isPipeInRft = r => String(r.Unit || '').toLowerCase() === 'rft' && /pipe/i.test(String(r.ItemName || '')) &&
+  (r.Category ? /^upvc pipes/i.test(String(r.Category)) : /\bu?pvc\b/i.test(String(r.ItemName || '')));
 function pipeLengths(r, q) {
   if (!isPipeInRft(r)) return '';
   const ft = Math.round(Number(q || 0) * 1000) / 1000;
@@ -11646,7 +11648,10 @@ async function printTransferGatePass(no) {
     <table><thead><tr><th style="width:34px">#</th><th style="width:110px">Item code</th><th>Description</th>
       <th style="width:60px">Unit</th><th class="r" style="width:95px">Qty sent</th><th class="r" style="width:105px">Qty received</th></tr></thead>
     <tbody>${lines.map((x, i) => `<tr><td>${i + 1}</td><td>${UI.esc(x.ItemCode || '')}</td><td>${UI.esc(x.ItemName || '')}</td>
-      <td>${UI.esc(x.Unit || '')}</td><td class="r">${q(x.Quantity)}</td><td class="r">${returned ? 'returned' : got(x) ? q(x.ReceivedQty) : ''}</td></tr>`).join('')}</tbody>
+      <td>${UI.esc(x.Unit || '')}</td>
+      <td class="r">${q(x.Quantity)}${isPipeInRft(x) ? `<br><span class="muted">${UI.esc(pipeLengths(x, x.Quantity))}</span>` : ''}</td>
+      <td class="r">${returned ? 'returned' : got(x) ? q(x.ReceivedQty) +
+        (isPipeInRft(x) ? `<br><span class="muted">${UI.esc(pipeLengths(x, x.ReceivedQty))}</span>` : '') : ''}</td></tr>`).join('')}</tbody>
     <tfoot><tr><td colspan="4">${lines.length} item${lines.length === 1 ? '' : 's'}</td><td></td><td></td></tr></tfoot></table>
     ${t.ReceiveRemarks && !returned ? `<p class="muted" style="margin-top:8px">Receiving remarks: ${UI.esc(t.ReceiveRemarks)}</p>` : ''}
     <div class="hands">${hand('Vehicle no.')}${hand('Driver name')}${hand('Driver CNIC / phone')}${hand('Time out')}</div>`;
@@ -21760,7 +21765,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '3928f3a8a54a';
+window.PMS_BUILD = 'e4ee3c1b013a';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
