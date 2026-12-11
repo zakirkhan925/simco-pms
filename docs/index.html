@@ -10129,8 +10129,10 @@ function stockLineEditor(host, opts) {
       return `<tr>
         <td class="wide">${l.ItemID ? '' : `<input class="input" type="search" data-find="${i}" placeholder="Search code or name…" autocomplete="off" style="margin-bottom:4px">`}
           <select class="input" data-item="${i}">${options}</select></td>
-        <td class="num">${it ? UI.fmt.number(it.Closing, 3) + ' ' + UI.esc(it.Unit) : '—'}</td>
-        <td class="num"><input class="input" type="number" step="any" min="0" data-qty="${i}" value="${l.Quantity === '' ? '' : UI.esc(l.Quantity)}" style="text-align:right"></td>
+        <td class="num">${it ? UI.fmt.number(it.Closing, 3) + ' ' + UI.esc(it.Unit) +
+          (isPipeInRft(it) ? `<br><span class="muted">${UI.esc(pipeLengths(it, it.Closing))}</span>` : '') : '—'}</td>
+        <td class="num"><input class="input" type="number" step="any" min="0" data-qty="${i}" value="${l.Quantity === '' ? '' : UI.esc(l.Quantity)}" style="text-align:right">
+          ${it && isPipeInRft(it) ? `<div class="muted" data-len="${i}">${l.Quantity === '' ? '' : UI.esc(pipeLengths(it, l.Quantity))}</div>` : ''}</td>
         ${opts.withReason ? `<td><select class="input" data-reason="${i}"><option value="">(sheet's)</option>${opts.reasons.map(x =>
           `<option${x === l.ReasonCode ? ' selected' : ''}>${UI.esc(x)}</option>`).join('')}</select></td>` : ''}
         <td><button type="button" class="btn btn-ghost btn-sm" data-del="${i}" aria-label="Remove line">×</button></td></tr>`;
@@ -10158,7 +10160,14 @@ function stockLineEditor(host, opts) {
         if (hit) { lines[+f.dataset.find].ItemID = hit.ItemID; draw(); }
       };
     });
-    tbody.querySelectorAll('[data-qty]').forEach(s => s.oninput = () => { lines[+s.dataset.qty].Quantity = s.value; if (opts.onChange) opts.onChange(); });
+    tbody.querySelectorAll('[data-qty]').forEach(s => s.oninput = () => {
+      lines[+s.dataset.qty].Quantity = s.value;
+      // Pipe in Rft: the lengths it comes to, as typed (owner, 11 Dec 2026).
+      const len = tbody.querySelector(`[data-len="${s.dataset.qty}"]`);
+      const it = len && rows.find(r => r.ItemID === lines[+s.dataset.qty].ItemID);
+      if (len) len.textContent = s.value === '' || !it ? '' : pipeLengths(it, s.value);
+      if (opts.onChange) opts.onChange();
+    });
     tbody.querySelectorAll('[data-reason]').forEach(s => s.onchange = () => { lines[+s.dataset.reason].ReasonCode = s.value; });
     tbody.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { lines.splice(+b.dataset.del, 1); draw(); });
     if (opts.onChange) opts.onChange();
@@ -11272,7 +11281,12 @@ async function openIssueForm() {
       const q = Number(tr.querySelector('[data-f="Quantity"]').value) || 0;
       // td[...]: the item's <option>s carry data-available too and come first in the row (5 Dec 2026:
       // a bare [data-available] wrote the figure over the first option and left this cell at 0).
-      tr.querySelector('td[data-available]').textContent = UI.fmt.number(available, 3);
+      // Pipe in Rft also in 13 ft lengths (owner, 11 Dec 2026).
+      const pipe = opt && opt.dataset.pipe ? { Unit: 'Rft', Category: 'UPVC pipes', ItemName: 'pipe' } : null;
+      tr.querySelector('td[data-available]').innerHTML = UI.fmt.number(available, 3) +
+        (pipe ? `<br><span class="muted">${UI.esc(pipeLengths(pipe, available))}</span>` : '');
+      const qLen = tr.querySelector('[data-qlen]');
+      if (qLen) qLen.textContent = pipe && tr.querySelector('[data-f="Quantity"]').value !== '' ? pipeLengths(pipe, q) : '';
       tr.querySelector('[data-value]').textContent = UI.fmt.number(q * rate);
       // Flag the shortfall in the form: the server refuses it anyway, but the
       // storekeeper should not have to submit to find out.
@@ -11297,10 +11311,12 @@ async function openIssueForm() {
     const tr = UI.el('tr');
     tr.innerHTML =
       `<td><select class="input" data-f="ItemID">${available.map(s =>
-        `<option value="${UI.esc(s.ItemID)}" data-available="${s.Closing}" data-rate="${s.AvgRate}">
+        `<option value="${UI.esc(s.ItemID)}" data-available="${s.Closing}" data-rate="${s.AvgRate}"
+          data-pipe="${isPipeInRft(s) ? 1 : ''}">
           ${UI.esc(s.ItemCode)} — ${UI.esc(s.ItemName)}</option>`).join('')}</select></td>
        <td class="num" data-available>0</td>
-       <td><input class="input" type="number" step="any" min="0" data-f="Quantity" style="text-align:right"></td>
+       <td><input class="input" type="number" step="any" min="0" data-f="Quantity" style="text-align:right">
+         <div class="muted num" data-qlen></div></td>
        <td><input class="input" data-f="CostCode"></td>
        <td class="num" data-value>0</td>
        <td><button class="btn btn-sm btn-ghost" data-remove>&times;</button></td>`;
@@ -21744,7 +21760,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '915023537164';
+window.PMS_BUILD = '3928f3a8a54a';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
