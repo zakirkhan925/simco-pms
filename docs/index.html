@@ -14196,7 +14196,7 @@ function lineGrid(items, units, opts) {
            <th class="num" style="width:110px">Quantity</th>
            <th class="num" style="width:110px">Rate</th>
            <th class="num" style="width:130px">Amount</th>
-           <th style="width:34px"></th>
+           <th style="width:84px"></th>
          </tr></thead>
          <tbody id="lineRows"></tbody>
          <tfoot><tr>
@@ -14278,7 +14278,9 @@ function lineGrid(items, units, opts) {
                     : o.ratesLocked ? 'Approved agreement: only an administrator can change a rate' : ''}"
                   value="${row.Rate === undefined ? '' : row.Rate}"></td>
        <td class="num"><span class="line-amount">—</span></td>
-       <td><button class="line-drop" type="button" title="${locked
+       <td style="white-space:nowrap"><button class="btn btn-ghost btn-sm" type="button" data-lmv="up" title="Move this line up one row"
+             style="padding:2px 5px">↑</button><button class="btn btn-ghost btn-sm" type="button" data-lmv="down"
+             title="Move this line down one row" style="padding:2px 5px">↓</button><button class="line-drop" type="button" title="${locked
              ? lineQty(row.billed) + ' ' + UI.esc(row.Unit) + ' already billed — this line cannot be removed'
              : 'Remove this line'}"${locked ? ' disabled' : ''}>×</button></td>`;
     tbody.appendChild(tr);
@@ -14290,6 +14292,13 @@ function lineGrid(items, units, opts) {
     tr.querySelector('.cover-btn').onclick = () => coverPicker(tr);
     const drop = tr.querySelector('.line-drop');
     if (!locked) drop.onclick = () => { tr.remove(); recalc(); };
+    // Moving a line (owner, 12 Dec 2026), as a heading moves: past a heading it goes into that
+    // section, so a line can be added to an upper section after a later one exists.
+    tr.querySelectorAll('[data-lmv]').forEach(b => { b.onclick = () => {
+      if (b.dataset.lmv === 'up' && tr.previousElementSibling) tbody.insertBefore(tr, tr.previousElementSibling);
+      else if (b.dataset.lmv === 'down' && tr.nextElementSibling) tbody.insertBefore(tr.nextElementSibling, tr);
+      b.focus();
+    }; });
   };
 
   /** The summary under a line's code: what it covers, and its share. */
@@ -21765,7 +21774,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'e4ee3c1b013a';
+window.PMS_BUILD = 'a15433e0db3c';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
