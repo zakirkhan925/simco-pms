@@ -16120,7 +16120,7 @@ async function cashAccountForm() {
     { name: 'ProjectID', label: 'Project', type: 'select', required: true,
       options: [{ value: '', label: '— choose the project —' }]
         .concat(projects.map(p => ({ value: p.ProjectID, label: p.ProjectName + ' (' + p.ProjectID + ')' }))),
-      hint: 'Its own project. It may also pay for the other projects its holder is assigned to.' },
+      hint: 'Its own project. It also pays for the projects its holder is assigned to, unless others are ticked under Edit float.' },
     { name: 'CustodianUserID', label: 'Held by', type: 'select', required: true,
       options: [{ value: '', label: '— choose who holds it —' }]
         .concat(users.map(u => ({ value: u.UserID, label: u.Name + ' (' + u.Role + ')' }))),
@@ -16159,12 +16159,14 @@ async function cashAccountForm() {
  * is fixed; a change of holder is a hand-over, refused by the server while a
  * period report is open.
  */
-async function cashAccountEditDialog(a, canMove) {
+async function cashAccountEditDialog(a, canMove, paysNow) {
   const users = (await api('listUsers', { pageSize: 200 })).data.rows
     .filter(u => String(u.Status) === 'Active' || u.UserID === a.CustodianUserID);
   // Its project may change only while nothing has gone through it (17 Nov 2026).
-  const projects = canMove ? (await api('listProjects', { pageSize: 200 })).data.rows
-    .filter(p => String(p.Status) !== 'Closed' || p.ProjectID === a.ProjectID) : [];
+  // The other projects it pays for (owner, 14 Dec 2026): shown once the server sends the field.
+  const paysField = 'PaysForProjects' in a;
+  const allProjects = (canMove || paysField) ? (await api('listProjects', { pageSize: 200 })).data.rows : [];
+  const projects = allProjects.filter(p => String(p.Status) !== 'Closed' || p.ProjectID === a.ProjectID);
   const fields = (canMove ? [
     { name: 'ProjectID', label: 'Project', type: 'select', required: true, span: 2,
       options: projects.map(p => ({ value: p.ProjectID, label: p.ProjectName + ' (' + p.ProjectID + ')' })),
@@ -16181,6 +16183,54 @@ async function cashAccountEditDialog(a, canMove) {
   const form = UI.form(fields, { ProjectID: a.ProjectID, Name: a.Name, CustodianUserID: a.CustodianUserID,
                                  FloatLimit: a.FloatLimit, Remarks: a.Remarks || '' });
   body.appendChild(form);
+  let pick = null;
+  if (paysField) {
+    const ticked = new Set(String(a.PaysForProjects || '').split(',').map(x => x.trim()).filter(Boolean));
+    const fallback = (paysNow || []).filter(p => p.ProjectID !== a.ProjectID).map(p => p.ProjectName || p.ProjectID);
+    const choices = allProjects.filter(p => String(p.Status) !== 'Closed' || ticked.has(String(p.ProjectID)))
+      .sort((x, y) => String(x.ProjectName).localeCompare(String(y.ProjectName)));
+    pick = UI.el('div', { style: 'margin-top:14px' });
+    pick.innerHTML = `
+      <div class="flex gap-8" style="align-items:center;justify-content:space-between;margin-bottom:6px">
+        <strong style="font-size:13px">Other projects this float pays for</strong>
+        <span class="flex gap-8"><input class="input" id="fpSearch" placeholder="Search projects" style="width:180px">
+          <button type="button" class="btn btn-sm" id="fpNone">Clear</button></span>
+      </div>
+      <div id="fpList" style="max-height:200px;overflow:auto;border:1px solid var(--border, #ddd);border-radius:6px;padding:6px 10px">
+        ${choices.map(p => `<label class="fp-row" data-own="${p.ProjectID === a.ProjectID ? 1 : ''}" style="display:flex;gap:8px;align-items:center;padding:3px 0;font-size:13px">
+          <input type="checkbox" value="${UI.esc(p.ProjectID)}"${ticked.has(String(p.ProjectID)) ? ' checked' : ''}>
+          <span>${UI.esc(p.ProjectName)} <span class="muted">${UI.esc(p.ProjectID)}${String(p.Status) !== 'Active' ? ' · ' + UI.esc(p.Status) : ''}</span></span>
+        </label>`).join('') || '<span class="muted">No projects</span>'}
+      </div>
+      <div class="muted" id="fpCount" style="font-size:12px;margin-top:4px"></div>
+      <div class="muted" style="font-size:12px;margin-top:2px">Its own project is always paid for. With nothing ticked it pays
+        for the projects its holder is assigned to${fallback.length ? ': ' + UI.esc(fallback.join(', ')) : ''}.
+        Expenses, vendor and subcontractor payments, and labour and salary sheets all follow this list.</div>`;
+    body.appendChild(pick);
+    const ownProject = () => (form.querySelector('[name="ProjectID"]') || {}).value || a.ProjectID;
+    const refresh = () => {
+      const own = ownProject();
+      pick.querySelectorAll('.fp-row').forEach(r => {
+        const box = r.querySelector('input');
+        const isOwn = box.value === own;
+        if (isOwn) box.checked = false;
+        box.disabled = isOwn;
+        r.style.opacity = isOwn ? '0.5' : '';
+      });
+      const n = pick.querySelectorAll('#fpList input:checked').length;
+      pick.querySelector('#fpCount').textContent = n ? n + ' other project' + (n === 1 ? '' : 's') + ' ticked'
+        : 'Nothing ticked: the holder\'s assigned projects';
+    };
+    pick.querySelectorAll('#fpList input').forEach(c => { c.onchange = refresh; });
+    const sel = form.querySelector('[name="ProjectID"]');
+    if (sel) sel.addEventListener('change', refresh);
+    pick.querySelector('#fpNone').onclick = () => { pick.querySelectorAll('#fpList input').forEach(c => { c.checked = false; }); refresh(); };
+    pick.querySelector('#fpSearch').oninput = e => {
+      const q = String(e.target.value || '').toLowerCase();
+      pick.querySelectorAll('.fp-row').forEach(r => { r.style.display = r.textContent.toLowerCase().indexOf(q) === -1 ? 'none' : 'flex'; });
+    };
+    refresh();
+  }
   UI.modal({
     title: 'Edit float ' + a.CashAccountID, body,
     footer: [
@@ -16188,6 +16238,7 @@ async function cashAccountEditDialog(a, canMove) {
       { label: 'Save', class: 'btn-primary', onClick: async m => {
           const data = UI.validate(form, fields);
           if (!data) return;
+          if (pick) data.PaysForProjects = [...pick.querySelectorAll('#fpList input:checked')].map(c => c.value);
           m.busy(true);
           try {
             const res = await api('updateCashAccount', a.CashAccountID, data);
@@ -16327,7 +16378,7 @@ async function pageCashAccount(root, accountId) {
 
   const on = (id, fn) => { const b = document.getElementById(id); if (b) b.onclick = fn; };
   on('cashBack', () => navigate('cash'));
-  on('cashEditBtn', () => cashAccountEditDialog(a, !!d.canMoveProject));
+  on('cashEditBtn', () => cashAccountEditDialog(a, !!d.canMoveProject, d.projects));
   on('cashIssueBtn', () => cashIssueDialog(accountId, p));
   on('cashSpendBtn', () => cashSpendDialog(accountId, d));
   on('cashCatBtn', () => expenseCategoriesDialog(() => navigate('cash-account', accountId)));
@@ -21774,7 +21825,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'a15433e0db3c';
+window.PMS_BUILD = '1662ed7d5ca5';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
