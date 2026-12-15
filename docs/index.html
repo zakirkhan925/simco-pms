@@ -13632,6 +13632,8 @@ async function pageSubcontractor(root, subId) {
     pageHead(s.CompanyName, ((s.CategoryList || [s.Trade]).join(' · ')) + ' · ' + s.SubcontractorID,
       (d.canEdit ? `<button class="btn" id="subEdit">Edit</button>` : '') +
       (d.canPayAdvance ? ` <button class="btn" id="subAdvBtn">Record advance</button>` : '') +
+      // One cheque against several of his bills (owner, 15 Dec 2026); an older server sends no openBills.
+      (d.canPayBills && (d.openBills || []).length ? ` <button class="btn" id="subPayBills">Pay bills</button>` : '') +
       (d.canCreateAgreement ? ` <button class="btn btn-primary" id="newAgrBtn">+ New agreement</button>` : '')) +
     `<div class="stat-grid" style="margin-bottom:16px">
        ${(() => {
@@ -13864,6 +13866,8 @@ async function pageSubcontractor(root, subId) {
   if (nb) nb.onclick = () => agreementForm(null, subId, () => navigate('subcontractor', subId));
   const ab = document.getElementById('subAdvBtn');
   if (ab) ab.onclick = () => subAdvanceDialog(s, d.agreements, () => navigate('subcontractor', subId));
+  const pb = document.getElementById('subPayBills');
+  if (pb) pb.onclick = () => subPayBillsDialog(s, d.openBills, () => navigate('subcontractor', subId));
   if (d.canLedger) {
     document.getElementById('subLedApply').onclick = () => loadSubLedger(subId);
     document.getElementById('subLedAgr').onchange = () => loadSubLedger(subId);
@@ -15717,6 +15721,124 @@ function subPaymentDialog(billId, outstanding) {
             navigate('subbill', billId);
           } catch (e) { m.busy(false); UI.error('Could not record the payment', e.message); }
         } }
+    ]
+  });
+}
+
+/**
+ * One cheque against several of a subcontractor's bills (owner, 15 Dec 2026). Tick the bills, or
+ * type the cheque's amount and let it settle the oldest first; one bill ticked is an ordinary
+ * payment, two or more are recorded together (recordSubcontractorPaymentGroup) and print one BPV.
+ */
+function subPayBillsDialog(sub, bills, onSaved) {
+  const n2 = x => Math.round((Number(x) || 0) * 100) / 100;
+  const fields = [
+    { name: 'PaymentDate', label: 'Payment date', type: 'date', required: true, value: new Date().toISOString().slice(0, 10) },
+    { name: 'Method', label: 'Method', type: 'select', options: ['Bank transfer', 'Cheque', 'Cash', 'Online'] },
+    ...bankFieldFor(), { name: 'Reference', label: 'Cheque / transfer number' },
+    { name: 'Remarks', label: 'Remarks', type: 'textarea', span: 2 }
+  ];
+  const body = UI.el('div');
+  const box = UI.el('div');
+  box.innerHTML = `
+    <div class="filters" style="margin:0 0 8px">
+      <div class="field"><label for="spbCheque">Cheque amount</label>
+        <input class="input" type="number" step="0.01" min="0" id="spbCheque" placeholder="optional"></div>
+      <button class="btn btn-sm" id="spbSpread">Settle oldest bills first</button>
+      <span class="muted" style="font-size:12px">or tick the bills and set each amount below</span>
+    </div>
+    <div class="table-wrap"><table class="table" id="spbTable">
+      <thead><tr><th style="width:28px"><input type="checkbox" id="spbAll" title="Tick all"></th><th>Bill</th><th>Project</th>
+        <th>Agreement</th><th>Date</th><th class="num">Net payable</th><th class="num">Paid</th><th class="num">Outstanding</th>
+        <th class="num" style="width:140px">Pay now</th></tr></thead>
+      <tbody>${bills.map((b, i) => `<tr data-i="${i}">
+        <td><input type="checkbox" class="spb-tick"></td>
+        <td class="mono">${UI.esc(b.BillNumber && b.BillNumber !== b.SubBillID ? b.BillNumber + ' · ' + b.SubBillID : b.SubBillID)}</td>
+        <td>${UI.esc(b.ProjectName || b.ProjectID)}</td><td class="mono">${UI.esc(b.AgreementID)}</td>
+        <td>${UI.esc(b.BillDate ? UI.fmt.date(b.BillDate) : '')}</td>
+        <td class="num">${cash(b.NetPayable)}</td><td class="num">${cash(b.Paid)}</td><td class="num">${cash(b.Outstanding)}</td>
+        <td class="num"><input class="input spb-amt" type="number" step="0.01" min="0" value="${b.Outstanding}" disabled
+          style="text-align:right"></td></tr>`).join('')}</tbody>
+      <tfoot><tr><td></td><td colspan="7" class="num"><strong id="spbCount">No bill ticked</strong></td>
+        <td class="num"><strong id="spbTotal">—</strong></td></tr></tfoot>
+    </table></div>`;
+  body.appendChild(box);
+  const form = UI.form(fields, {});
+  body.appendChild(form);
+  const rows = () => Array.from(box.querySelectorAll('#spbTable tbody tr'));
+  const ticked = () => rows().filter(r => r.querySelector('.spb-tick').checked);
+  const recount = () => {
+    const t = ticked();
+    const total = n2(t.reduce((s, r) => s + n2(r.querySelector('.spb-amt').value), 0));
+    box.querySelector('#spbCount').textContent = !t.length ? 'No bill ticked'
+      : t.length === 1 ? '1 bill' : t.length + ' bills on one cheque (one BPV)';
+    box.querySelector('#spbTotal').textContent = t.length ? cash(total) : '—';
+  };
+  const setTick = (r, on, amount) => {
+    const tick = r.querySelector('.spb-tick'), amt = r.querySelector('.spb-amt');
+    tick.checked = on; amt.disabled = !on;
+    amt.value = on && amount !== undefined ? amount : bills[Number(r.dataset.i)].Outstanding;
+  };
+  rows().forEach(r => {
+    r.querySelector('.spb-tick').addEventListener('change', e => { setTick(r, e.target.checked); recount(); });
+    r.querySelector('.spb-amt').addEventListener('input', recount);
+  });
+  box.querySelector('#spbAll').addEventListener('change', e => { rows().forEach(r => setTick(r, e.target.checked)); recount(); });
+  // The cheque's amount spread over the bills, oldest first; the last one it reaches may be paid in part.
+  box.querySelector('#spbSpread').onclick = () => {
+    let left = n2(box.querySelector('#spbCheque').value);
+    if (!(left > 0)) { UI.warn('Type the cheque amount first.'); return; }
+    rows().forEach(r => {
+      const owed = bills[Number(r.dataset.i)].Outstanding;
+      const take = n2(Math.min(owed, left));
+      setTick(r, take > 0, take);
+      left = n2(left - take);
+    });
+    recount();
+    if (left > 0) UI.warn(`That is ${cash(left)} more than all his open bills come to; the rest is not allocated. Record it as an advance instead.`);
+  };
+
+  UI.modal({
+    title: 'Pay bills — ' + sub.CompanyName, size: 'wide', body,
+    footer: [
+      { label: 'Cancel', onClick: m => m.close() },
+      { label: 'Record payment', class: 'btn-primary', onClick: async m => {
+        const data = UI.validate(form, fields);
+        if (!data) return;
+        const lines = ticked().map(r => {
+          const b = bills[Number(r.dataset.i)];
+          return { SubBillID: b.SubBillID, Amount: n2(r.querySelector('.spb-amt').value), owed: b.Outstanding };
+        });
+        if (!lines.length) { UI.warn('Tick the bills this cheque pays.'); return; }
+        const bad = lines.find(l => !(l.Amount > 0) || l.Amount > l.owed + 0.005);
+        if (bad) {
+          UI.warn(!(bad.Amount > 0) ? `Enter what is paid against ${bad.SubBillID}, or untick it.`
+            : `${bad.SubBillID} has only ${cash(bad.owed)} outstanding.`);
+          return;
+        }
+        m.busy(true);
+        let res, printId;
+        try {
+          if (lines.length === 1) {
+            res = await api('recordSubcontractorPayment', lines[0].SubBillID, Object.assign({}, data, { Amount: lines[0].Amount }));
+            printId = res.data && res.data.payment && res.data.payment.SubPaymentID;
+          } else {
+            res = await api('recordSubcontractorPaymentGroup', Object.assign({}, data, {
+              SubcontractorID: sub.SubcontractorID, Lines: lines.map(l => ({ SubBillID: l.SubBillID, Amount: l.Amount })) }));
+            printId = res.data && res.data.PaymentGroup;
+          }
+        } catch (e) { m.busy(false); UI.error('Could not record the payment', e.message); return; }
+        m.close();
+        // The voucher is printed on a click of its own, so the browser does not block the print window.
+        UI.modal({
+          title: 'Payment recorded', size: 'narrow', body: UI.el('p', { text: res.message }),
+          footer: [
+            { label: 'Close', onClick: mm => { mm.close(); if (onSaved) onSaved(); } },
+            ...(printId ? [{ label: 'Print voucher', class: 'btn-primary', onClick: mm => {
+              printRecord('SUBPAY', printId); mm.close(); if (onSaved) onSaved(); } }] : [])
+          ]
+        });
+      } }
     ]
   });
 }
@@ -21043,9 +21165,11 @@ function paymentVoucherHtml(p) {
 
   let pay, id, date, payee, desc, gross, tax = 0, method = '', floatName = '', reversed = false;
   // One cheque against several invoices (owner, 30 Nov 2026): the whole cheque, a Dr line per invoice.
-  const grp = k === 'VENDORPAY' && d.group && (d.group.lines || []).length ? d.group : null;
+  // One cheque against several subcontractor bills (15 Dec 2026), the same way: a Dr line per bill.
+  const grp = (k === 'VENDORPAY' || k === 'SUBPAY') && d.group && (d.group.lines || []).length ? d.group : null;
   const invName = l => (l.InvoiceNumber && l.InvoiceNumber !== l.SupplierInvoiceID ? l.InvoiceNumber + ' (' + l.SupplierInvoiceID + ')'
     : l.SupplierInvoiceID);
+  const billName = l => (l.BillNumber && l.BillNumber !== l.SubBillID ? l.BillNumber + ' (' + l.SubBillID + ')' : l.SubBillID);
   if (k === 'VENDORPAY') {
     pay = d.payment || {}; id = pay.VendorPaymentID; date = pay.PaymentDate;
     payee = d.vendor ? d.vendor.CompanyName : (L.VendorID || pay.VendorID);
@@ -21069,6 +21193,12 @@ function paymentVoucherHtml(p) {
       (d.agreement ? ' (' + d.agreement.AgreementID + (d.agreement.Scope ? ' — ' + d.agreement.Scope : '') + ')' : '') +
       (pay.Remarks ? ' — ' + pay.Remarks : '');
     reversed = !!pay.IsReversed || pay.Status === 'Reversed';
+    if (grp) {
+      id = grp.PaymentGroup; gross = Number(grp.Amount) || 0;
+      desc = 'Payment against ' + grp.lines.length + ' bills: ' + grp.lines.map(billName).join(', ') +
+        (pay.Remarks ? ' — ' + pay.Remarks : '');
+      reversed = grp.lines.every(l => l.Status === 'Reversed');
+    }
   } else if (k === 'PAYROLLPAY') {
     // A labour or salary sheet paid (9 Dec 2026): one cheque or one float payment, the people it paid listed below.
     pay = d.payment || {}; id = pay.VoucherID; date = pay.Date;
@@ -21112,7 +21242,11 @@ function paymentVoucherHtml(p) {
     : proj ? (proj.Location || proj.ProjectName || '') : (headOffice ? 'Head Office' : '');
   const office = fromFloat ? floatName : 'Head Office';
 
-  const lines = grp
+  const lines = grp && k === 'SUBPAY'
+    ? grp.lines.map(l => [payee, lineProj(l), 'Bill ' + billName(l) + (l.AgreementID ? ', ' + l.AgreementID : '') +
+        (Number(l.BillNet) && Number(l.Amount) < Number(l.BillNet) ? ' — part payment of ' + n2(l.BillNet) : '') +
+        (l.Status === 'Reversed' ? ' — reversed' : ''), Number(l.Amount) || 0, 0])
+    : grp
     ? grp.lines.map(l => [payee, lineProj(l), 'Invoice ' + invName(l) +
         (Number(l.InvoiceNet) && Number(l.Amount) < Number(l.InvoiceNet) ? ' — part payment of ' + n2(l.InvoiceNet) : '') +
         (l.Status === 'Reversed' ? ' — reversed' : ''), Number(l.Amount) || 0, 0])
@@ -21833,7 +21967,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'c19e6b7f1840';
+window.PMS_BUILD = '71c82cd2292b';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
