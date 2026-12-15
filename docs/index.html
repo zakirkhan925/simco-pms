@@ -12858,10 +12858,10 @@ const EXPENSE_TONE = { 'Draft': 'grey', 'Submitted': 'blue', 'Approved': 'green'
                        'Rejected': 'red', 'Returned': 'amber', 'Paid': 'green' };
 const AGREEMENT_TONE = { 'Draft': 'grey', 'Pending Approval': 'blue', 'Returned': 'amber',
                          'Active': 'green', 'Suspended': 'amber',
-                         'Completed': 'blue', 'Terminated': 'red' };
+                         'Completed': 'blue', 'Terminated': 'red', 'Superseded': 'grey' };
 const SUBBILL_TONE = { 'Draft': 'grey', 'Submitted': 'blue', 'Returned': 'amber',
                        'Approved': 'green', 'Partially Paid': 'violet', 'Paid': 'green',
-                       'Rejected': 'red' };
+                       'Rejected': 'red', 'Voided': 'grey' };
 
 const cash = v => UI.fmt.money(v, App.settings['company.currencySymbol'] || 'Rs');
 
@@ -14691,11 +14691,22 @@ async function pageAgreement(root, agreementId) {
   }
   if (d.canBill) actions.push(`<button class="btn btn-primary" id="agrBillBtn">+ New bill</button>`);
   if (d.canReleaseRetention) actions.push(`<button class="btn" id="agrRetention">Release retention</button>`);
+  // Superseded by a fuller agreement (owner, 15 Dec 2026): administrators, only when another approved one exists.
+  if (d.canSupersede && (d.supersedeTargets || []).length) actions.push(`<button class="btn btn-danger" id="agrSupersede">Supersede…</button>`);
+  const supBanner = (a.Status === 'Superseded' && a.SupersededBy
+      ? `<div class="banner banner-warn" style="margin-bottom:12px"><strong>Superseded by
+           <a href="#" class="link" data-goagr="${UI.esc(a.SupersededBy)}">${UI.esc(a.SupersededBy)}</a></strong>
+           ${a.SupersededAt ? ' on ' + UI.esc(UI.fmt.date(String(a.SupersededAt).slice(0, 10))) : ''}${a.SupersedeReason ? ' — ' + UI.esc(a.SupersedeReason) : ''}.
+           Its bills are voided (kept here, counted nowhere) and its payments were moved to ${UI.esc(a.SupersededBy)}.</div>` : '') +
+    ((d.supersedes || []).length
+      ? `<div class="banner" style="margin-bottom:12px">Supersedes ${d.supersedes.map(x =>
+          `<a href="#" class="link" data-goagr="${UI.esc(x.AgreementID)}">${UI.esc(x.AgreementID)}</a>` +
+          (x.Reason ? ' (' + UI.esc(x.Reason) + ')' : '')).join(', ')}: payments made there now stand here, marked “moved from”.</div>` : '');
 
   root.innerHTML =
     pageHead(agreementId, (d.subcontractor ? d.subcontractor.CompanyName : '') +
       ' · ' + (d.project ? d.project.ProjectName : '') +
-      ' · ' + (a.RateBasis || 'Rate basis not stated'), actions.join(' ')) +
+      ' · ' + (a.RateBasis || 'Rate basis not stated'), actions.join(' ')) + supBanner +
     `<div class="stat-grid" style="margin-bottom:16px">
        ${statTile('Contract value', cash(p.contractValue),
            a.IsMeasured ? p.lineCount + ' measured line(s)' : UI.esc(a.Scope || ''))}
@@ -14865,6 +14876,8 @@ async function pageAgreement(root, agreementId) {
   on('agrBillBtn', () => subBillForm(agreementId, d, () => navigate('agreement', agreementId)));
   on('agrRecovery', () => subRecoveryForm(agreementId, d, () => navigate('agreement', agreementId)));
   on('agrStatusBtn', () => agreementStatusDialog(agreementId, d.allowedTransitions, a.Status));
+  on('agrSupersede', () => supersedeDialog(agreementId, d.supersedeTargets));
+  root.querySelectorAll('[data-goagr]').forEach(x => { x.onclick = e => { e.preventDefault(); navigate('agreement', x.dataset.goagr); }; });
   on('agrSubmit', async () => {
     try { UI.success((await api('submitAgreement', agreementId)).message); navigate('agreement', agreementId); }
     catch (e) { UI.error('Could not submit', e.message); }
@@ -15428,6 +15441,79 @@ async function subBillForm(agreementId, agreementData, onSaved, existing) {
   });
 }
 
+/**
+ * Supersede this agreement by a fuller one (owner, 15 Dec 2026). The server works out what would happen
+ * (check) before anything is written: which bills are voided, where each payment goes.
+ */
+function supersedeDialog(oldId, targets) {
+  const fields = [
+    { name: 'NewID', label: 'Superseded by', type: 'select', required: true, span: 2,
+      options: targets.map(t => ({ value: t.AgreementID, label: (t.AgreementNumber || t.AgreementID) + ' — ' + cash(t.ContractValue) +
+        (t.Scope ? ' · ' + t.Scope : '') + (t.Status !== 'Active' ? ' (' + t.Status + ')' : '') })) },
+    { name: 'Reason', label: 'Reason', type: 'textarea', required: true, span: 2 }
+  ];
+  const body = UI.el('div');
+  body.appendChild(UI.el('p', { class: 'muted', text: oldId + ' will be marked Superseded. Its approved bills are voided — kept and ' +
+    'shown, but no longer counted as cost, billed or retention — and its payments move to the agreement chosen, each keeping its ' +
+    'number, date, cheque and amount. Nothing is reversed or deleted.' }));
+  const form = UI.form(fields, {});
+  body.appendChild(form);
+  const planBox = UI.el('div', { class: 'mt-8' });
+  body.appendChild(planBox);
+  let checkedFor = '';
+  const showPlan = pl => {
+    const pays = pl.payments || [], vb = pl.voidBills || [], nb = pl.newBills || [];
+    planBox.innerHTML =
+      `<h4 style="margin:12px 0 6px;font-size:13px">Bills voided on ${UI.esc(oldId)}</h4>` +
+      (vb.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Bill</th><th>Status</th><th class="num">Work</th>
+         <th class="num">Retention</th><th class="num">Net</th></tr></thead><tbody>${vb.map(b => `<tr><td class="mono">${UI.esc(b.SubBillID)}</td>
+         <td>${UI.esc(b.Status)}</td><td class="num">${cash(b.GrossAmount)}</td><td class="num">${cash(b.RetentionAmount)}</td>
+         <td class="num">${cash(b.NetPayable)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None.</p>') +
+      `<h4 style="margin:12px 0 6px;font-size:13px">Payments moved to ${UI.esc(pl.new)}</h4>` +
+      (pays.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Payment</th><th>Date</th><th class="num">Amount</th>
+         <th>Was</th><th>Becomes</th></tr></thead><tbody>${pays.map(x => `<tr><td class="mono">${UI.esc(x.SubPaymentID)}</td>
+         <td>${UI.esc(UI.fmt.date(x.PaymentDate))}</td><td class="num">${cash(x.Amount)}</td><td>${UI.esc(x.Was)} · ${UI.esc(x.From)}</td>
+         <td>${x.As === 'Bill' ? 'Payment on ' + UI.esc(x.ToBill) : 'Advance, recovered from bills'}</td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="muted">None.</p>') +
+      (nb.length ? `<h4 style="margin:12px 0 6px;font-size:13px">Bills on ${UI.esc(pl.new)} afterwards</h4>
+         <div class="table-wrap"><table class="table"><thead><tr><th>Bill</th><th class="num">Net payable</th><th class="num">Paid before</th>
+         <th class="num">Moved in</th><th class="num">Still to pay</th><th>Status</th></tr></thead><tbody>${nb.map(b => `<tr>
+         <td class="mono">${UI.esc(b.SubBillID)}</td><td class="num">${cash(b.NetPayable)}</td><td class="num">${cash(b.PaidBefore)}</td>
+         <td class="num">${cash(b.Moved)}</td><td class="num"><strong>${cash(b.Outstanding)}</strong></td><td>${UI.esc(b.Status)}</td></tr>`).join('')}
+         </tbody></table></div>` : '') +
+      (pl.advanceMoved ? `<p class="muted" style="margin-top:6px">${cash(pl.advanceMoved)} becomes advance on ${UI.esc(pl.new)}.</p>` : '') +
+      ((pl.recoveryNotes || []).length ? `<p class="muted">Recovery notes moving with it: ${pl.recoveryNotes.map(UI.esc).join(', ')}.</p>` : '');
+  };
+  const sel = form.querySelector('[name="NewID"]');
+  const check = async () => {
+    const to = sel.value;
+    if (!to) return null;
+    planBox.innerHTML = UI.loadingState ? UI.loadingState() : 'Working out…';
+    try {
+      const pl = (await api('supersedeAgreement', oldId, to, '', { check: true })).data;
+      checkedFor = to; showPlan(pl); return pl;
+    } catch (e) { checkedFor = ''; planBox.innerHTML = `<div class="banner banner-warn">${UI.esc(e.message)}</div>`; return null; }
+  };
+  sel.addEventListener('change', check);
+  UI.modal({
+    title: 'Supersede ' + oldId, size: 'wide', body,
+    footer: [
+      { label: 'Cancel', onClick: m => m.close() },
+      { label: 'Supersede', class: 'btn-danger', onClick: async m => {
+        const v = UI.validate(form, fields);
+        if (!v) return;
+        if (checkedFor !== v.NewID) { if (!(await check())) return; UI.warn('Check what will happen below, then press Supersede again.'); return; }
+        m.busy(true);
+        try {
+          const res = await api('supersedeAgreement', oldId, v.NewID, v.Reason);
+          m.close(); UI.success('Superseded', res.message); navigate('agreement', v.NewID);
+        } catch (e) { m.busy(false); UI.error('Not superseded', e.message); }
+      } }
+    ]
+  });
+  if (targets.length === 1) { sel.value = targets[0].AgreementID; check(); }
+}
+
 async function pageSubBill(root, billId) {
   if (!billId) { navigate('subcontractors'); return; }
   const d = (await api('getSubcontractorBill', billId)).data;
@@ -15449,6 +15535,11 @@ async function pageSubBill(root, billId) {
   if (d.canPay) actions.push(`<button class="btn btn-primary" id="sbPay">Record payment</button>`);
 
   root.innerHTML =
+    (b.Status === 'Voided' ? `<div class="banner banner-warn" style="margin-bottom:12px"><strong>Voided</strong>` +
+      (b.VoidedAt ? ' on ' + UI.esc(UI.fmt.date(String(b.VoidedAt).slice(0, 10))) : '') + ' — ' + UI.esc(b.VoidReason || '') +
+      '. Kept for the record; not counted as cost, billed work, retention or tax.' +
+      ((d.movedPayments || []).length ? ' Its payments now stand on ' + d.movedPayments.map(x => UI.esc(x.SubPaymentID) + ' → ' +
+        UI.esc(x.SubBillID || ('advance on ' + x.AgreementID))).join(', ') + '.' : '') + '</div>' : '') +
     pageHead(billId, (d.subcontractor ? d.subcontractor.CompanyName : '') +
       ' · ' + (d.agreement ? d.agreement.AgreementID : ''), actions.join(' ')) +
     ((d.items || []).length
@@ -15536,7 +15627,8 @@ async function pageSubBill(root, billId) {
         r.IsReversed ? `<s class="muted">${cash(r.Amount)}</s>` : cash(r.Amount) },
       { key: 'Method', label: 'Method' },
       { key: 'Reference', label: 'Reference', render: r =>
-        r.Reference ? `<span class="mono">${UI.esc(r.Reference)}</span>` : '—' },
+        (r.Reference ? `<span class="mono">${UI.esc(r.Reference)}</span>` : '—') +
+        (r.MovedFrom ? `<br><span class="muted" style="font-size:11.5px">moved from ${UI.esc(r.MovedFrom)}</span>` : '') },
       { key: 'Status', label: '', render: r => r.IsReversed
         ? UI.badge('Reversed', 'red') +
           (r.ReversalReason ? `<br><span class="muted">${UI.esc(r.ReversalReason)}</span>` : '')
@@ -21191,7 +21283,9 @@ function paymentVoucherHtml(p) {
     const b = d.bill;
     desc = what + (b ? ' against bill ' + (b.BillNumber && b.BillNumber !== b.SubBillID ? b.BillNumber : b.SubBillID) : '') +
       (d.agreement ? ' (' + d.agreement.AgreementID + (d.agreement.Scope ? ' — ' + d.agreement.Scope : '') + ')' : '') +
-      (pay.Remarks ? ' — ' + pay.Remarks : '');
+      (pay.Remarks ? ' — ' + pay.Remarks : '') +
+      // Moved when its agreement was superseded (15 Dec 2026): where it was first paid.
+      (pay.MovedFrom ? ' (paid against ' + pay.MovedFrom + ', agreement since superseded)' : '');
     reversed = !!pay.IsReversed || pay.Status === 'Reversed';
     if (grp) {
       id = grp.PaymentGroup; gross = Number(grp.Amount) || 0;
@@ -21967,7 +22061,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '71c82cd2292b';
+window.PMS_BUILD = '2e70e8244ce4';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
