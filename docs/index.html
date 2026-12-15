@@ -16309,9 +16309,9 @@ async function pageCashAccount(root, accountId) {
           (r.BankAccount || r.Reference
             ? `<br><span class="muted" style="font-size:12px">${r.BankAccount ? UI.esc(r.BankAccount) : 'Cash in hand'}` +
               `${r.Reference ? ' · Cheque / ref ' + UI.esc(r.Reference) : ''}</span>` : '') +
-          // Spent on another of the custodian's projects (11 Nov 2026).
-          (r.ProjectName && String(r.ProjectID) !== String(a.ProjectID)
-            ? `<br><span class="chip">${UI.esc(r.ProjectName)}</span>` : '') },
+          '' },
+      // Every entry's project (owner, 15 Dec 2026), not only those off the float's own.
+      { key: 'ProjectName', label: 'Project', width: '170px', render: r => UI.esc(r.ProjectName || a.ProjectName || r.ProjectID || '') },
       { key: 'In', label: 'In', align: 'right',
         render: r => r.Signed > 0 ? `<span class="num-pos">${cash(r.Amount)}</span>` : '' },
       { key: 'Out', label: 'Out', align: 'right',
@@ -16759,6 +16759,14 @@ async function cashEditDialog(txnId, onDone) {
     { name: 'PayeeName', label: 'Paid to' },
     { name: 'Description', label: 'What was it for?', type: 'textarea', span: 2 }
   ];
+  // An expense's project, while its report is open (owner, 15 Dec 2026). Offered only by a server that sends it.
+  const project = !!d.canEditProject && Array.isArray(d.projects) && d.projects.length > 0;
+  if (project) {
+    const opts = d.projects.map(p => ({ value: p.ProjectID, label: p.ProjectName || p.ProjectID }));
+    if (t.ProjectID && !opts.some(o => o.value === t.ProjectID)) opts.unshift({ value: t.ProjectID, label: t.ProjectName || t.ProjectID });
+    fields.unshift({ name: 'ProjectID', label: 'Project', type: 'select', required: true, span: 2, options: opts,
+      hint: 'The project this money was spent on. Its expense is booked there when the report is approved.' });
+  }
 
   const body = UI.el('div');
   const head = UI.el('div', { class: 'banner banner-info' });
@@ -16770,7 +16778,7 @@ async function cashEditDialog(txnId, onDone) {
   body.appendChild(head);
 
   const form = UI.form(fields, {
-    Amount: t.Amount, TxnDate: t.TxnDate, Category: t.Category,
+    ProjectID: t.ProjectID, Amount: t.Amount, TxnDate: t.TxnDate, Category: t.Category,
     CostCode: t.CostCode, PayeeName: t.PayeeName, Description: t.Description
   });
   body.appendChild(form);
@@ -17000,10 +17008,10 @@ async function pageCashReport(root, reportId) {
       { key: 'Type', label: 'Movement', width: '165px',
         render: x => UI.esc(CASH_TYPE_LABEL[x.Type] || x.Type) },
       { key: 'Description', label: 'Detail', render: x => UI.esc(x.Description || '') +
-          (x.PayeeName ? ` <span class="muted">· ${UI.esc(x.PayeeName)}</span>` : '') +
-          // Booked to another project than the float's (11 Nov 2026).
-          (x.ProjectName && String(x.ProjectID) !== String(d.account.ProjectID)
-            ? `<br><span class="chip">${UI.esc(x.ProjectName)}</span>` : '') },
+          (x.PayeeName ? ` <span class="muted">· ${UI.esc(x.PayeeName)}</span>` : '') },
+      // Every entry's project (owner, 15 Dec 2026), not only those off the float's own.
+      { key: 'ProjectName', label: 'Project', width: '170px',
+        render: x => UI.esc(x.ProjectName || d.account.ProjectName || x.ProjectID || '') },
       { key: 'Category', label: 'Category', width: '130px',
         render: x => x.Category ? UI.esc(x.Category) : '<span class="muted">—</span>' },
       { key: 'Amount', label: 'Amount', align: 'right',
@@ -20877,13 +20885,13 @@ const PRINT_BODIES = {
           <td class="r">${n(d.byProject.reduce((s, x) => s + Number(x.payments || 0), 0))}</td>
           <td class="r">${n(d.byProject.reduce((s, x) => s + Number(x.total || 0), 0))}</td></tr></tfoot></table>` : ''}
       ${(d.rows || []).length ? `<h3 style="font-size:12px;margin:18px 0 0">Entries</h3>
-        <table><thead><tr><th>Date</th><th>Type</th><th>Detail</th>
+        <table><thead><tr><th>Date</th><th>Type</th><th>Detail</th><th>Project</th>
           <th class="r">In</th><th class="r">Out</th></tr></thead>
         <tbody>${d.rows.map(t => `<tr>
           <td>${UI.esc(t.TxnDate || '')}</td>
           <td>${UI.esc(String(t.Type || '').replace(/_/g, ' ').toLowerCase())}</td>
-          <td>${UI.esc(t.Description || t.Category || '')}${t.ProjectName && String(t.ProjectID) !== String(a.ProjectID)
-            ? '<br><small>' + UI.esc(t.ProjectName) + '</small>' : ''}</td>
+          <td>${UI.esc(t.Description || t.Category || '')}</td>
+          <td>${UI.esc(t.ProjectName || a.ProjectName || t.ProjectID || '')}</td>
           <td class="r">${t.Signed > 0 ? n(t.Amount) : ''}</td>
           <td class="r">${t.Signed < 0 ? n(t.Amount) : ''}</td></tr>`).join('')}</tbody></table>` : ''}`;
   }
@@ -21825,7 +21833,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '1662ed7d5ca5';
+window.PMS_BUILD = 'c19e6b7f1840';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
