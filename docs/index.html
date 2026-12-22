@@ -13798,11 +13798,12 @@ async function pageSubcontractor(root, subId) {
         { key: 'Amount', label: 'Amount', align: 'right', render: r => cash(r.Amount) },
         { key: 'Method', label: 'Paid by', render: r => UI.esc(r.Method || '—') +
             (r.Reference ? `<br><span class="muted mono">${UI.esc(r.Reference)}</span>` : '') },
-        { key: 'Remarks', label: 'For' },
+        { key: 'Remarks', label: 'For', render: r => (Number(r.Amount) < 0
+            ? UI.badge('Deducted from cheque', 'blue') + ` <span class="mono">${UI.esc(r.PaymentGroup || '')}</span><br>` : '') + UI.esc(r.Remarks || '') },
         { key: 'AgreementID', label: 'Recovered through', render: r => r.AgreementID
             ? `<a href="#" class="link" data-agr="${r.AgreementID}">` +
               UI.esc(r.AgreementNumber || r.AgreementID) + '</a>' +
-              (d.canReassign ? ` <button class="linklike" data-advmove="${UI.esc(r.SubPaymentID)}">Change</button>` : '')
+              (d.canReassign && Number(r.Amount) > 0 ? ` <button class="linklike" data-advmove="${UI.esc(r.SubPaymentID)}">Change</button>` : '')
             : (d.canEdit
                 ? `<button class="linklike" data-tag="${r.SubPaymentID}">Attach to agreement</button>`
                 : '<span class="muted">Not on an agreement</span>') },
@@ -13845,6 +13846,7 @@ async function pageSubcontractor(root, subId) {
           confirmLabel: 'Reverse advance', danger: true,
           intro: `<strong>${cash(adv.Amount)}</strong> advanced on ${UI.fmt.date(adv.PaymentDate)} comes off what
             this subcontractor has received. It stays on the record marked Reversed — nothing is deleted.` +
+            (Number(adv.Amount) < 0 ? ' An advance was deducted from this cheque, so <strong>the whole cheque is reversed</strong>: its bills, its retention and the deduction.' : '') +
             (adv.CashAccountID ? ' It came out of a working cash float, so the cash returns to that float as a movement dated today.' : '') +
             ' It cannot be reversed once bills have recovered it.',
           onConfirm: async reason => {
@@ -13890,7 +13892,7 @@ function subLedWindow() {
 }
 
 const SUBLED_TONE = { Bill: 'amber', Payment: 'green', Advance: 'blue',
-                      'Retention released': 'violet', 'Retention paid': 'green' };
+                      'Retention released': 'violet', 'Retention paid': 'green', 'Advance recovered': 'blue' };
 
 async function loadSubLedger(subId) {
   const host = document.getElementById('subLedger');
@@ -13905,6 +13907,7 @@ async function loadSubLedger(subId) {
            ['Billed', cash(s.billed)],
            ['Paid', cash(s.paid)],
            ['Advanced', cash(s.advanced)],
+           ...(s.advanceDeducted ? [['Advance deducted', cash(s.advanceDeducted)]] : []),
            ['Retention released', cash(s.retentionReleased)],
            ['Balance', cash(s.closingBalance), 'strong'],
            ['Retention held', cash(s.retentionHeld)]]
@@ -14784,7 +14787,8 @@ async function pageAgreement(root, agreementId) {
           title: 'Reverse release ' + rel.SubPaymentID,
           label: 'Why is this being reversed?',
           confirmLabel: 'Reverse release', danger: true,
-          intro: `<strong>${cash(rel.Amount)}</strong> released on ${UI.fmt.date(rel.PaymentDate)} is held again on this agreement.`,
+          intro: `<strong>${cash(rel.Amount)}</strong> released on ${UI.fmt.date(rel.PaymentDate)} is held again on this agreement.` +
+            (rel.ReversesTogether ? ' An advance was deducted from this cheque, so <strong>the whole cheque is reversed</strong>: its bills, its retention and the deduction.' : ''),
           onConfirm: async reason => {
             const res = await api('reverseSubcontractorPayment', rel.SubPaymentID, reason);
             UI.success('Reversed', res.message);
@@ -14883,7 +14887,7 @@ async function pageAgreement(root, agreementId) {
     catch (e) { UI.error('Could not submit', e.message); }
   });
   on('agrRetention', () => releaseRetentionDialog(agreementId, p.retentionHeld,
-    d.canPay ? (d.bills || []).filter(b => b.IsApproved && Number(b.Outstanding) > 0) : []));
+    d.canPay ? (d.bills || []).filter(b => b.IsApproved && Number(b.Outstanding) > 0) : [], Number(p.advanceDeductible) || 0));
   on('agrApprove', () => decideAgreementDialog(agreementId, 'APPROVE'));
   on('agrReturn', () => decideAgreementDialog(agreementId, 'RETURN'));
   on('agrReject', () => decideAgreementDialog(agreementId, 'REJECT'));
@@ -15034,9 +15038,10 @@ async function subAdvanceDialog(s, agreements, onDone) {
 
 /**
  * Hand back retention held on this agreement's bills (owner's decision, 23 Oct 2026). What the agreement's
- * bills still owe is listed too, so one cheque and one voucher can cover both (22 Dec 2026).
+ * bills still owe is listed too, so one cheque and one voucher can cover both, less any advance he has not yet
+ * worked off (22 Dec 2026).
  */
-function releaseRetentionDialog(agreementId, held, openBills) {
+function releaseRetentionDialog(agreementId, held, openBills, advance) {
   const n2 = x => Math.round((Number(x) || 0) * 100) / 100;
   const bills = openBills || [];
   const fields = [
@@ -15061,20 +15066,47 @@ function releaseRetentionDialog(agreementId, held, openBills) {
         <td class="num">${cash(b.Outstanding)}</td>
         <td class="num"><input class="input rr-amt" type="number" step="0.01" min="0" value="${b.Outstanding}" disabled
           style="text-align:right"></td></tr>`).join('')}</tbody></table></div>
-      <p id="rrTotal" style="margin:8px 0 14px;text-align:right"></p>`;
+      <div style="height:12px"></div>`;
     body.appendChild(box);
   }
+  const adv = UI.el('div');
+  if (advance > 0) {
+    adv.innerHTML = `<div class="filters" style="margin:0 0 6px;align-items:center">
+        <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="rrAdvTick" checked>
+          <span>Deduct advance not yet recovered (<strong>${cash(advance)}</strong>)</span></label>
+        <input class="input" type="number" step="0.01" min="0" id="rrAdv" aria-label="Advance to deduct" style="width:140px;text-align:right">
+      </div><p id="rrAdvNote" style="margin:0 0 10px;font-size:12.5px"></p>`;
+    body.appendChild(adv);
+  }
   body.appendChild(form);
+  const totalLine = UI.el('p', { id: 'rrTotal' });
+  totalLine.style.cssText = 'margin:12px 0 14px;text-align:right';
+  if (bills.length || advance > 0) body.appendChild(totalLine);
   const ticked = () => Array.from(box.querySelectorAll('#rrBills tbody tr')).filter(r => r.querySelector('.rr-tick').checked)
     .map(r => ({ SubBillID: bills[Number(r.dataset.i)].SubBillID, Amount: n2(r.querySelector('.rr-amt').value),
                  owed: bills[Number(r.dataset.i)].Outstanding }));
   const retained = form.querySelector('[name="Amount"]');
+  const advTick = adv.querySelector('#rrAdvTick'), advAmt = adv.querySelector('#rrAdv');
+  let advTyped = false;   // until he types his own figure, the deduction follows what is on the payment
+  const deduction = () => advTick && advTick.checked ? n2(advAmt.value) : 0;
   const recount = () => {
-    const due = n2(ticked().reduce((s, l) => s + l.Amount, 0));
-    const el = box.querySelector('#rrTotal');
-    if (el) el.innerHTML = `Bills ${UI.esc(cash(due))} + retention ${UI.esc(cash(n2(retained.value)))} =
-      <strong>${UI.esc(cash(n2(due + n2(retained.value))))} on this payment</strong>`;
+    const due = n2(ticked().reduce((s, l) => s + l.Amount, 0)), ret = n2(retained.value);
+    if (advTick) {
+      advAmt.disabled = !advTick.checked;
+      if (!advTyped) advAmt.value = Math.max(0, Math.min(advance, n2(due + ret)));
+      const left = n2(advance - deduction());
+      const note = adv.querySelector('#rrAdvNote');
+      note.textContent = left > 0 ? `He will still owe ${cash(left)} of the advance after this payment.` : 'The advance is fully recovered.';
+      note.style.color = left > 0 ? 'var(--warn, #b45309)' : 'var(--text-muted)';
+    }
+    totalLine.innerHTML = `Bills ${UI.esc(cash(due))} + retention ${UI.esc(cash(ret))}` +
+      (deduction() ? ` − advance ${UI.esc(cash(deduction()))}` : '') +
+      ` = <strong>${UI.esc(cash(n2(due + ret - deduction())))} on this payment</strong>`;
   };
+  if (advTick) {
+    advTick.addEventListener('change', () => { advTyped = false; recount(); });
+    advAmt.addEventListener('input', () => { advTyped = true; recount(); });
+  }
   box.querySelectorAll('.rr-tick').forEach(t => t.addEventListener('change', () => {
     const amt = t.closest('tr').querySelector('.rr-amt');
     amt.disabled = !t.checked;
@@ -15085,7 +15117,7 @@ function releaseRetentionDialog(agreementId, held, openBills) {
   retained.addEventListener('input', recount);
   recount();
   UI.modal({
-    title: 'Release retention', size: bills.length ? 'wide' : 'narrow', body,
+    title: 'Release retention', size: bills.length || advance > 0 ? 'wide' : 'narrow', body,
     footer: [
       { label: 'Cancel', onClick: m => m.close() },
       { label: 'Release', class: 'btn-primary', onClick: async m => {
@@ -15098,6 +15130,10 @@ function releaseRetentionDialog(agreementId, held, openBills) {
               : `${bad.SubBillID} has only ${cash(bad.owed)} outstanding.`);
             return;
           }
+          const off = deduction(), gross = n2(lines.reduce((s, l) => s + l.Amount, 0) + n2(data.Amount));
+          if (off < 0 || off > advance + 0.005) { UI.warn(`The advance left to recover is ${cash(advance)}.`); return; }
+          if (off > gross + 0.005) { UI.warn(`The advance deducted is more than this payment (${cash(gross)}).`); return; }
+          if (off) data.AdvanceDeduction = off;
           if (lines.length) data.Lines = lines.map(l => ({ SubBillID: l.SubBillID, Amount: l.Amount }));
           m.busy(true);
           let res;
@@ -15709,7 +15745,8 @@ async function pageSubBill(root, billId) {
           ${UI.fmt.date(pay.PaymentDate)} goes back onto the bill as outstanding.` +
           (fromFloat
             ? ' It came out of a working cash float, so the cash returns to that float as a movement dated today.'
-            : ''),
+            : '') +
+          (pay.ReversesTogether ? ' An advance was deducted from this cheque, so <strong>the whole cheque is reversed</strong>: its bills, its retention and the deduction.' : ''),
         onConfirm: async reason => {
           const res = await api('reverseSubcontractorPayment', pay.SubPaymentID, reason);
           UI.success('Reversed', res.message);
@@ -21393,9 +21430,12 @@ function paymentVoucherHtml(p) {
     if (grp) {
       id = grp.PaymentGroup; gross = Number(grp.Amount) || 0;
       // The agreement's retention may be released on the same cheque (22 Dec 2026).
-      const gb = grp.lines.filter(l => l.PaymentType !== 'Retention'), gr = grp.lines.find(l => l.PaymentType === 'Retention');
-      desc = 'Payment against ' + (gb.length === 1 ? 'bill ' : gb.length + ' bills: ') + gb.map(billName).join(', ') +
-        (gr ? ' and retention release (' + gr.AgreementID + ')' : '') +
+      // and an advance not yet recovered taken off it.
+      const gr = grp.lines.find(l => l.PaymentType === 'Retention'), ga = grp.lines.find(l => l.PaymentType === 'Advance');
+      const gb = grp.lines.filter(l => l !== gr && l !== ga);
+      desc = [gb.length ? 'Payment against ' + (gb.length === 1 ? 'bill ' : gb.length + ' bills: ') + gb.map(billName).join(', ') : '',
+        gr ? (gb.length ? 'retention release (' : 'Retention release (') + gr.AgreementID + ')' : ''].filter(Boolean).join(' and ') +
+        (ga ? ', less advance ' + n2(-ga.Amount) : '') +
         (pay.Remarks ? ' — ' + pay.Remarks : '');
       reversed = grp.lines.every(l => l.Status === 'Reversed');
     }
@@ -21443,7 +21483,9 @@ function paymentVoucherHtml(p) {
   const office = fromFloat ? floatName : 'Head Office';
 
   const lines = grp && k === 'SUBPAY'
-    ? grp.lines.map(l => [payee, lineProj(l), (l.PaymentType === 'Retention' ? 'Retention release' : 'Bill ' + billName(l)) + (l.AgreementID ? ', ' + l.AgreementID : '') +
+    ? grp.lines.map(l => l.PaymentType === 'Advance'
+        ? [payee, lineProj(l), 'Advance recovered, ' + l.AgreementID + (l.Status === 'Reversed' ? ' — reversed' : ''), 0, -Number(l.Amount) || 0]
+        : [payee, lineProj(l), (l.PaymentType === 'Retention' ? 'Retention release' : 'Bill ' + billName(l)) + (l.AgreementID ? ', ' + l.AgreementID : '') +
         (Number(l.BillNet) && Number(l.Amount) < Number(l.BillNet) ? ' — part payment of ' + n2(l.BillNet) : '') +
         (l.Status === 'Reversed' ? ' — reversed' : ''), Number(l.Amount) || 0, 0])
     : grp
@@ -21451,7 +21493,8 @@ function paymentVoucherHtml(p) {
         (Number(l.InvoiceNet) && Number(l.Amount) < Number(l.InvoiceNet) ? ' — part payment of ' + n2(l.InvoiceNet) : '') +
         (l.Status === 'Reversed' ? ' — reversed' : ''), Number(l.Amount) || 0, 0])
     : [[payee, projCode, desc, gross, 0]];
-  lines.push([creditGl, projCode, creditGl + (pay.Reference ? ' — ' + pay.Reference : ''), 0, net]);
+  // Everything set off against the advance: no money left, so no bank or cash line.
+  if (net || !grp) lines.push([creditGl, projCode, creditGl + (pay.Reference ? ' — ' + pay.Reference : ''), 0, net]);
   if (tax) lines.push(['Withholding tax payable', projCode, 'Tax withheld from ' + payee, 0, tax]);
   const totalDr = lines.reduce((s, l) => s + l[3], 0), totalCr = lines.reduce((s, l) => s + l[4], 0);
   const e = x => UI.esc(x == null ? '' : String(x));
@@ -21504,7 +21547,7 @@ ${reversed ? `<div class="rev">REVERSED${pay.ReversedAt ? ' on ' + e(day(pay.Rev
   ${lines.map(l => `<tr><td>${e(l[0])}</td><td>${e(l[1])}</td><td>${e(l[2])}</td>
       <td class="num">${l[3] ? n2(l[3]) : ''}</td><td class="num">${l[4] ? n2(l[4]) : ''}</td></tr>`).join('')}
   <tr class="tot"><td></td><td></td><td class="num">TOTAL&nbsp; ${e((App.settings && App.settings.currency) || 'PKR')}</td><td class="num">${n2(totalDr)}</td><td class="num">${n2(totalCr)}</td></tr>
-  <tr><td>In Words;</td><td colspan="4">${e(amountInWords(totalDr))}</td></tr>
+  <tr><td>In Words;</td><td colspan="4">${e(amountInWords(grp && grp.lines.some(l => Number(l.Amount) < 0) ? net : totalDr))}</td></tr>
 </table>
 <table class="v" style="border-top:none"><tr><td style="border:none;padding:0 8px 10px">
   <table class="sig">
@@ -21530,7 +21573,7 @@ ${k === 'PAYROLLPAY' && (pay.Lines || []).length ? `<table class="v" style="marg
       <td>${e(l.Designation)}</td><td class="num">${n2(l.Net)}</td></tr>`).join('')}
   <tr class="tot"><td></td><td colspan="3" class="num">TOTAL</td><td class="num">${n2(gross)}</td></tr>
 </table>` : ''}
-<p class="muted">PMS ${e(id || '')}${grp ? ' (one cheque: ' + e(grp.lines.map(l => l.VendorPaymentID).join(', ')) + ')' : ''}${pay.Method ? ' · ' + e(pay.Method) : ''} · Printed by ${e((App.user && App.user.Name) || 'unknown')} on ${e(printedAt)}</p>
+<p class="muted">PMS ${e(id || '')}${grp ? ' (one cheque: ' + e(grp.lines.map(l => l.SubPaymentID || l.VendorPaymentID).join(', ')) + ')' : ''}${pay.Method ? ' · ' + e(pay.Method) : ''} · Printed by ${e((App.user && App.user.Name) || 'unknown')} on ${e(printedAt)}</p>
 </body></html>`;
 }
 
@@ -22167,7 +22210,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'd98aea024fd7';
+window.PMS_BUILD = '338b4b023acd';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
