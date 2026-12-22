@@ -14882,7 +14882,8 @@ async function pageAgreement(root, agreementId) {
     try { UI.success((await api('submitAgreement', agreementId)).message); navigate('agreement', agreementId); }
     catch (e) { UI.error('Could not submit', e.message); }
   });
-  on('agrRetention', () => releaseRetentionDialog(agreementId, p.retentionHeld));
+  on('agrRetention', () => releaseRetentionDialog(agreementId, p.retentionHeld,
+    d.canPay ? (d.bills || []).filter(b => b.IsApproved && Number(b.Outstanding) > 0) : []));
   on('agrApprove', () => decideAgreementDialog(agreementId, 'APPROVE'));
   on('agrReturn', () => decideAgreementDialog(agreementId, 'RETURN'));
   on('agrReject', () => decideAgreementDialog(agreementId, 'REJECT'));
@@ -15031,8 +15032,13 @@ async function subAdvanceDialog(s, agreements, onDone) {
   });
 }
 
-/** Hand back retention held on this agreement's bills (owner's decision, 23 Oct 2026). */
-function releaseRetentionDialog(agreementId, held) {
+/**
+ * Hand back retention held on this agreement's bills (owner's decision, 23 Oct 2026). What the agreement's
+ * bills still owe is listed too, so one cheque and one voucher can cover both (22 Dec 2026).
+ */
+function releaseRetentionDialog(agreementId, held, openBills) {
+  const n2 = x => Math.round((Number(x) || 0) * 100) / 100;
+  const bills = openBills || [];
   const fields = [
     { name: 'Amount', label: 'Amount to release', type: 'number', required: true,
       hint: 'Up to ' + cash(held) + ' is held' },
@@ -15044,20 +15050,67 @@ function releaseRetentionDialog(agreementId, held) {
   ];
   const body = UI.el('div');
   const form = UI.form(fields, { Amount: held, PaymentDate: new Date().toISOString().slice(0, 10), Method: 'Bank transfer' });
+  const box = UI.el('div');
+  if (bills.length) {
+    box.innerHTML = `<p class="muted" style="margin:0 0 6px">Bills of this agreement still to be paid. Tick one to pay it on the same cheque.</p>
+      <div class="table-wrap"><table class="data" id="rrBills"><thead><tr><th style="width:28px"></th><th>Bill</th><th>Date</th>
+        <th class="num">Net payable</th><th class="num">Outstanding</th><th class="num" style="width:140px">Pay now</th></tr></thead>
+      <tbody>${bills.map((b, i) => `<tr data-i="${i}"><td><input type="checkbox" class="rr-tick" aria-label="Pay ${UI.esc(b.SubBillID)}"></td>
+        <td class="mono">${UI.esc(b.BillNumber && b.BillNumber !== b.SubBillID ? b.BillNumber + ' · ' + b.SubBillID : b.SubBillID)}</td>
+        <td>${UI.esc(b.BillDate ? UI.fmt.date(b.BillDate) : '')}</td><td class="num">${cash(b.NetPayable)}</td>
+        <td class="num">${cash(b.Outstanding)}</td>
+        <td class="num"><input class="input rr-amt" type="number" step="0.01" min="0" value="${b.Outstanding}" disabled
+          style="text-align:right"></td></tr>`).join('')}</tbody></table></div>
+      <p id="rrTotal" style="margin:8px 0 14px;text-align:right"></p>`;
+    body.appendChild(box);
+  }
   body.appendChild(form);
+  const ticked = () => Array.from(box.querySelectorAll('#rrBills tbody tr')).filter(r => r.querySelector('.rr-tick').checked)
+    .map(r => ({ SubBillID: bills[Number(r.dataset.i)].SubBillID, Amount: n2(r.querySelector('.rr-amt').value),
+                 owed: bills[Number(r.dataset.i)].Outstanding }));
+  const retained = form.querySelector('[name="Amount"]');
+  const recount = () => {
+    const due = n2(ticked().reduce((s, l) => s + l.Amount, 0));
+    const el = box.querySelector('#rrTotal');
+    if (el) el.innerHTML = `Bills ${UI.esc(cash(due))} + retention ${UI.esc(cash(n2(retained.value)))} =
+      <strong>${UI.esc(cash(n2(due + n2(retained.value))))} on this payment</strong>`;
+  };
+  box.querySelectorAll('.rr-tick').forEach(t => t.addEventListener('change', () => {
+    const amt = t.closest('tr').querySelector('.rr-amt');
+    amt.disabled = !t.checked;
+    if (!t.checked) amt.value = bills[Number(t.closest('tr').dataset.i)].Outstanding;
+    recount();
+  }));
+  box.querySelectorAll('.rr-amt').forEach(a => a.addEventListener('input', recount));
+  retained.addEventListener('input', recount);
+  recount();
   UI.modal({
-    title: 'Release retention', size: 'narrow', body,
+    title: 'Release retention', size: bills.length ? 'wide' : 'narrow', body,
     footer: [
       { label: 'Cancel', onClick: m => m.close() },
       { label: 'Release', class: 'btn-primary', onClick: async m => {
           const data = UI.validate(form, fields);
           if (!data) return;
+          const lines = ticked();
+          const bad = lines.find(l => !(l.Amount > 0) || l.Amount > l.owed + 0.005);
+          if (bad) {
+            UI.warn(!(bad.Amount > 0) ? `Enter what is paid against ${bad.SubBillID}, or untick it.`
+              : `${bad.SubBillID} has only ${cash(bad.owed)} outstanding.`);
+            return;
+          }
+          if (lines.length) data.Lines = lines.map(l => ({ SubBillID: l.SubBillID, Amount: l.Amount }));
           m.busy(true);
-          try {
-            UI.success((await api('releaseSubcontractorRetention', agreementId, data)).message);
-            m.close();
-            navigate('agreement', agreementId);
-          } catch (e) { m.busy(false); UI.error('Could not release retention', e.message); }
+          let res;
+          try { res = await api('releaseSubcontractorRetention', agreementId, data); }
+          catch (e) { m.busy(false); UI.error('Could not release retention', e.message); return; }
+          m.close();
+          const printId = (res.data && (res.data.PaymentGroup || (res.data.payment || {}).SubPaymentID)) || '';
+          const done = mm => { mm.close(); navigate('agreement', agreementId); };
+          // Printed on a click of its own, so the browser does not block the print window.
+          UI.modal({ title: 'Retention released', size: 'narrow', body: UI.el('p', { text: res.message }), footer: [
+            { label: 'Close', onClick: done },
+            ...(printId ? [{ label: 'Print voucher', class: 'btn-primary', onClick: mm => { printRecord('SUBPAY', printId); done(mm); } }] : [])
+          ] });
         } }
     ]
   });
@@ -21339,7 +21392,10 @@ function paymentVoucherHtml(p) {
     reversed = !!pay.IsReversed || pay.Status === 'Reversed';
     if (grp) {
       id = grp.PaymentGroup; gross = Number(grp.Amount) || 0;
-      desc = 'Payment against ' + grp.lines.length + ' bills: ' + grp.lines.map(billName).join(', ') +
+      // The agreement's retention may be released on the same cheque (22 Dec 2026).
+      const gb = grp.lines.filter(l => l.PaymentType !== 'Retention'), gr = grp.lines.find(l => l.PaymentType === 'Retention');
+      desc = 'Payment against ' + (gb.length === 1 ? 'bill ' : gb.length + ' bills: ') + gb.map(billName).join(', ') +
+        (gr ? ' and retention release (' + gr.AgreementID + ')' : '') +
         (pay.Remarks ? ' — ' + pay.Remarks : '');
       reversed = grp.lines.every(l => l.Status === 'Reversed');
     }
@@ -21387,7 +21443,7 @@ function paymentVoucherHtml(p) {
   const office = fromFloat ? floatName : 'Head Office';
 
   const lines = grp && k === 'SUBPAY'
-    ? grp.lines.map(l => [payee, lineProj(l), 'Bill ' + billName(l) + (l.AgreementID ? ', ' + l.AgreementID : '') +
+    ? grp.lines.map(l => [payee, lineProj(l), (l.PaymentType === 'Retention' ? 'Retention release' : 'Bill ' + billName(l)) + (l.AgreementID ? ', ' + l.AgreementID : '') +
         (Number(l.BillNet) && Number(l.Amount) < Number(l.BillNet) ? ' — part payment of ' + n2(l.BillNet) : '') +
         (l.Status === 'Reversed' ? ' — reversed' : ''), Number(l.Amount) || 0, 0])
     : grp
@@ -22111,7 +22167,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '3b3d76cae684';
+window.PMS_BUILD = 'd98aea024fd7';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
