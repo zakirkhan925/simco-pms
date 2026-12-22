@@ -17407,7 +17407,7 @@ async function pageTaxWithheld(root, arg) {
   try { projects = (await api('listProjects', { pageSize: 300 })).data.rows; } catch (e) { projects = []; }
   root.innerHTML =
     pageHead('Tax Withheld', 'Deducted from vendors, subcontractors and salaries; owed to FBR until a CPR closes it',
-      `<button class="btn" id="taxExport">Export</button>` +
+      `<button class="btn" id="taxPrint">Print</button> <button class="btn" id="taxExport">Export</button>` +
       (can('tax.deposit') ? `<button class="btn btn-primary" id="taxDepositBtn">+ Record FBR deposit (CPR)</button>` : '')) +
     `<div id="taxSummary" class="stat-grid" style="margin-bottom:16px"></div>
      <div class="card">
@@ -17456,6 +17456,7 @@ async function pageTaxWithheld(root, arg) {
     pageTaxWithheld(root);
   };
   document.getElementById('taxExport').onclick = exportTaxWithheld;
+  document.getElementById('taxPrint').onclick = printTaxWithheld;
   const dep = document.getElementById('taxDepositBtn');
   if (dep) dep.onclick = () => openTaxDeposit();
   await loadTaxWithheld();
@@ -17568,6 +17569,55 @@ function renderTaxDeposits(d) {
       });
     };
   });
+}
+
+/**
+ * The Tax Withheld list on paper (owner, 22 Dec 2026): what the filters show, every page of it, in the
+ * order on screen, with pending and deposited by section. Page only; the same list the screen reads.
+ */
+async function printTaxWithheld() {
+  let d;
+  try { d = (await api('listTaxWithheld', Object.assign({}, taxState, { page: 1, pageSize: 100000 }))).data; }
+  catch (e) { UI.error('Cannot print', e.message); return; }
+  if (!d.rows.length) { UI.warn('Nothing to print', 'No tax withheld matches these filters.'); return; }
+  const n = v => UI.fmt.number(v, 2);
+  const picked = id => { const el = document.getElementById(id); return el && el.value ? el.options[el.selectedIndex].text : ''; };
+  const s = d.summary;
+  const period = taxState.from || taxState.to
+    ? (taxState.from ? UI.fmt.date(taxState.from) : 'Start') + ' to ' + (taxState.to ? UI.fmt.date(taxState.to) : 'date')
+    : 'All dates';
+  const body = `
+    <dl class="kv">
+      <dt>Period</dt><dd>${UI.esc(period)}</dd>
+      <dt>Project</dt><dd>${UI.esc(picked('taxProject') || 'All projects')}</dd>
+      <dt>Deducted from</dt><dd>${UI.esc(picked('taxSource') || 'Vendors, subcontractors, salaries')}</dd>
+      <dt>Section</dt><dd>${UI.esc(taxState.section || 'All sections')}</dd>
+      <dt>Status</dt><dd>${UI.esc(picked('taxStatus') || 'Pending and deposited')}</dd>
+      ${taxState.search ? `<dt>Search</dt><dd>${UI.esc(taxState.search)}</dd>` : ''}
+    </dl>
+    <table><thead><tr><th>#</th><th>Date</th><th>Deducted on</th><th>From</th><th>Project</th><th>Section</th>
+      <th>Status</th><th class="r">Tax (Rs)</th></tr></thead>
+      <tbody>${d.rows.map((r, i) => `<tr><td>${i + 1}</td><td style="white-space:nowrap">${UI.esc(UI.fmt.date(r.date))}</td>
+        <td>${UI.esc(r.sourceId)}<br><span class="muted">${UI.esc(r.source)}</span></td>
+        <td>${UI.esc(r.party)}${r.document ? '<br><span class="muted">' + UI.esc(r.document) + '</span>' : ''}</td>
+        <td>${UI.esc(r.project)}</td><td>${UI.esc(r.section)}</td>
+        <td>${r.status === 'Deposited' ? 'Deposited<br><span class="muted">CPR ' + UI.esc(r.cprNumber) + ' · ' +
+          UI.esc(UI.fmt.date(r.cprDate)) + '</span>' : UI.esc(r.status)}</td>
+        <td class="r">${n(r.amount)}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><td colspan="7">Total (${d.rows.length} deduction${d.rows.length === 1 ? '' : 's'})</td>
+        <td class="r">${n(s.total)}</td></tr></tfoot>
+    </table>
+    <h3 style="margin-top:14px">By section</h3>
+    <table><thead><tr><th>Section</th><th class="r">Pending deposit</th><th class="r">Deposited</th><th class="r">Total</th></tr></thead>
+      <tbody>${s.bySection.map(x => `<tr><td>${UI.esc(x.section)}</td><td class="r">${n(x.pending)}</td>
+        <td class="r">${n(x.deposited)}</td><td class="r">${n(x.pending + x.deposited)}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><td>Total</td><td class="r">${n(s.pending)}</td><td class="r">${n(s.deposited)}</td>
+        <td class="r">${n(s.total)}</td></tr></tfoot>
+    </table>`;
+  UI.print.send(UI.print.page({
+    title: 'Tax withheld', meta: [period], body, signatures: ['Prepared by', 'Checked by', 'Approved by'],
+    styles: UI.print.docStyles() + '@page{size:A4 landscape} body{font-size:11px} tfoot{display:table-row-group} tr{break-inside:avoid}'
+  }));
 }
 
 /**
@@ -22061,7 +22111,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '2e70e8244ce4';
+window.PMS_BUILD = '3b3d76cae684';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
