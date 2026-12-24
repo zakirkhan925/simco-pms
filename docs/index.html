@@ -6068,7 +6068,8 @@ async function loadVendorLedger(vendorId) {
   const to = (document.getElementById('ledTo') || {}).value || '';
   const projectId = (document.getElementById('ledProject') || {}).value || '';
   try {
-    const d = (await api('getVendorLedger', vendorId, { from, to, projectId })).data;
+    const d = (await api('getVendorLedger', vendorId, { from, to, projectId,
+      showReversed: !!(document.getElementById('ledRev') || {}).checked })).data;
     const s = d.summary;
     // The project list is the projects this vendor's account touches, read from the
     // whole statement (owner's request, 12 Nov 2026). A narrowed one keeps the list it had.
@@ -6098,7 +6099,8 @@ async function loadVendorLedger(vendorId) {
            ['Received, not billed', UI.fmt.money(s.receivedNotInvoiced, sym)]])
           .map(t => `<div class="ledger-figure${t[2] ? ' is-total' : ''}">
             <span>${UI.esc(t[0])}</span><strong>${UI.esc(t[1])}</strong></div>`).join('')}
-      </div>`;
+      </div>` + (d.entries.some(e => e.type === 'Reversal')
+        ? '<div class="muted" style="font-size:12.5px;padding:0 16px 10px">Reversed payments are shown with their reversal; each pair cancels out, so the balance does not change.</div>' : '');
 
     // The brought-forward line makes the running balance verifiable: every
     // figure in the Balance column follows from the one above it.
@@ -6116,7 +6118,8 @@ async function loadVendorLedger(vendorId) {
           r.opening ? '' : UI.fmt.date(r.date) },
         { key: 'type', label: 'Type', width: '92px', render: r =>
           r.opening ? '' : UI.badge(r.type, r.type === 'Invoice' ? 'amber' : r.type === 'Debit note' ? 'violet'
-            : r.type === 'Opening balance' ? 'blue' : r.type === 'Tax withheld' ? 'red' : 'green') },
+            : r.type === 'Opening balance' ? 'blue' : r.type === 'Tax withheld' || r.type === 'Reversal' ? 'red'
+            : r.type === 'Reversed payment' ? 'grey' : 'green') },
         { key: 'ref', label: 'Reference', width: '130px', render: r =>
           r.opening ? '' :
           // The reference is what someone reads out on the phone, so it is
@@ -6147,6 +6150,7 @@ async function loadVendorLedger(vendorId) {
               // A payment or advance keyed wrong is reversed, not deleted (24 Oct 2026).
               (can('vendor.pay') ? ` <button class="btn btn-sm btn-danger" data-revpay="${UI.esc(r.ref)}">Reverse</button>` : '') +
               `</div>`
+            : r.type === 'Reversed payment' || r.type === 'Reversal' ? ''
             : r.type === 'Debit note'
             ? `<div class="row-actions"><button class="btn btn-sm"
                  data-debitnote="${UI.esc(r.ref)}">Open</button></div>`
@@ -6245,7 +6249,8 @@ async function exportVendorLedger(vendorId) {
   const to = (document.getElementById('ledTo') || {}).value || '';
   const projectId = (document.getElementById('ledProject') || {}).value || '';
   try {
-    const d = (await api('getVendorLedger', vendorId, { from, to, projectId })).data;
+    const d = (await api('getVendorLedger', vendorId, { from, to, projectId,
+      showReversed: !!(document.getElementById('ledRev') || {}).checked })).data;
     const head = ['Date', 'Type', 'Reference', 'Document', 'Project', 'Detail',
                   'Debit', 'Credit', 'Balance'];
     const esc = v => {
@@ -7006,6 +7011,8 @@ async function pageVendorProfile(root, vendorId) {
              <input class="input" type="date" id="ledTo"></div>
            <div class="field"><label for="ledProject">Project</label>
              <select class="input" id="ledProject"><option value="">All projects</option></select></div>
+           <label style="display:flex;gap:6px;align-items:center;font-size:12.5px;align-self:end;padding-bottom:8px">
+             <input type="checkbox" id="ledRev"> Show reversed payments</label>
            <button class="btn btn-sm" id="ledApply">Apply</button>
            <button class="btn btn-sm" id="ledPrint">Print statement</button>
            <button class="btn btn-sm" id="ledCsv">Export</button>
@@ -7079,13 +7086,16 @@ async function pageVendorProfile(root, vendorId) {
   });
   const lpj = document.getElementById('ledProject');
   if (lpj) lpj.onchange = () => loadVendorLedger(vendorId);
+  const lrv = document.getElementById('ledRev');
+  if (lrv) lrv.onchange = () => loadVendorLedger(vendorId);
   const csv = document.getElementById('ledCsv');
   if (csv) csv.onclick = () => exportVendorLedger(vendorId);
   const lp = document.getElementById('ledPrint');
   if (lp) lp.onclick = () => printRecord('VENDORSTMT', vendorId, {
     from: (document.getElementById('ledFrom') || {}).value || '',
     to: (document.getElementById('ledTo') || {}).value || '',
-    projectId: (document.getElementById('ledProject') || {}).value || ''
+    projectId: (document.getElementById('ledProject') || {}).value || '',
+    showReversed: !!(document.getElementById('ledRev') || {}).checked
   });
   if (d.canLedger) loadVendorLedger(vendorId);
 
@@ -13698,6 +13708,8 @@ async function pageSubcontractor(root, subId) {
              <input class="input" type="date" id="subLedFrom"></div>
            <div class="field"><label for="subLedTo">To</label>
              <input class="input" type="date" id="subLedTo"></div>
+           <label style="display:flex;gap:6px;align-items:center;font-size:12.5px;align-self:end;padding-bottom:8px">
+             <input type="checkbox" id="subLedRev"> Show reversed payments</label>
            <button class="btn btn-sm" id="subLedApply">Apply</button>
            <button class="btn btn-sm" id="subLedPrint">Print statement</button>
            <button class="btn btn-sm" id="subLedCsv">Export</button>
@@ -13873,6 +13885,7 @@ async function pageSubcontractor(root, subId) {
   if (d.canLedger) {
     document.getElementById('subLedApply').onclick = () => loadSubLedger(subId);
     document.getElementById('subLedAgr').onchange = () => loadSubLedger(subId);
+    document.getElementById('subLedRev').onchange = () => loadSubLedger(subId);
     document.getElementById('subLedCsv').onclick = () => exportSubLedger(subId);
     document.getElementById('subLedPrint').onclick = () => printRecord('SUBSTMT', subId, subLedWindow());
     loadSubLedger(subId);
@@ -13888,11 +13901,13 @@ async function pageSubcontractor(root, subId) {
 function subLedWindow() {
   return { from: (document.getElementById('subLedFrom') || {}).value || '',
            to: (document.getElementById('subLedTo') || {}).value || '',
-           agreementId: (document.getElementById('subLedAgr') || {}).value || '' };
+           agreementId: (document.getElementById('subLedAgr') || {}).value || '',
+           showReversed: !!(document.getElementById('subLedRev') || {}).checked };
 }
 
 const SUBLED_TONE = { Bill: 'amber', Payment: 'green', Advance: 'blue',
-                      'Retention released': 'violet', 'Retention paid': 'green', 'Advance recovered': 'blue' };
+                      'Retention released': 'violet', 'Retention paid': 'green', 'Advance recovered': 'blue',
+                      'Reversed payment': 'grey', Reversal: 'red' };
 
 async function loadSubLedger(subId) {
   const host = document.getElementById('subLedger');
@@ -13918,7 +13933,7 @@ async function loadSubLedger(subId) {
         Balance = payable on approved bills ${cash(s.payableOnBills)}
         − advance not yet recovered ${cash(s.advanceUnrecovered)}.
         Bills are entered after retention; retention held (${cash(s.retentionHeld)}) is not in the balance
-        and comes in when it is released.</div>`;
+        and comes in when it is released.${d.entries.some(e => e.type === 'Reversal') ? '<br>Reversed payments are shown with their reversal; each pair cancels out, so the balance does not change.' : ''}</div>`;
     // Debit and credit totals at the foot (owner, 28 Nov 2026).
     const sumOf = k => d.entries.reduce((t, e) => t + (Number(e[k]) || 0), 0);
     const rows = [{ opening: true, description: 'Balance brought forward', balance: d.openingBalance }]
@@ -22210,7 +22225,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '338b4b023acd';
+window.PMS_BUILD = 'ac7344a9a489';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
