@@ -1929,7 +1929,9 @@ const NAV = [
   ]},
   // The accounts, as accounting software shows them (owner, 24 Dec 2026).
   { group: 'Financial', items: [
-    { id: 'accounts', label: 'Chart of Accounts', icon: '☰', phase: 9, perm: 'accounts.view' }
+    { id: 'accounts', label: 'Chart of Accounts', icon: '☰', phase: 9, perm: 'accounts.view' },
+    { id: 'journals', label: 'Receipts & Journals', icon: '⇄', phase: 9, perm: 'accounts.view' },
+    { id: 'statements', label: 'Financial Statements', icon: '◳', phase: 9, perm: 'accounts.view' }
   ]},
   // Labour and salaries, each its own module (owner's request, 9 Nov 2026).
   { group: 'Workforce & Payroll', items: [
@@ -2434,7 +2436,7 @@ const ROUTE_SOURCE = {
   'material-issues': 'Stock.html', 'transfers': 'Stock.html', 'stock-reports': 'Insights.html',
   'rar': 'Billing.html', 'expenses': 'Costs.html', 'subcontractors': 'Costs.html',
   'cash': 'Treasury.html', 'labour': 'Payroll.html', 'salaries': 'Payroll.html', 'documents': 'Data.html', 'reports': 'Insights.html',
-  'accounts': 'Accounts.html', 'management': 'Insights.html', 'notifications': 'Alerts.html',
+  'accounts': 'Accounts.html', 'journals': 'Accounts.html', 'statements': 'Accounts.html', 'management': 'Insights.html', 'notifications': 'Alerts.html',
   'import-export': 'Data.html'
 };
 
@@ -12604,6 +12606,8 @@ function openPaymentForm(d) {
     { name: 'PaymentDate', label: 'Received on', type: 'date', required: true },
     { name: 'Method', label: 'Method', type: 'select',
       options: ['Bank transfer', 'Cheque', 'Cash', 'Online'] },
+    ...((App.settings.bankAccounts || []).length ? [{ name: 'BankAccount', label: 'Received in (bank)', type: 'select',
+      options: [{ value: '', label: 'Choose, unless cash' }].concat(App.settings.bankAccounts), hint: 'Needed unless it was cash' }] : []),
     { name: 'Reference', label: 'Reference' },
     { name: 'Remarks', label: 'Remarks', type: 'textarea', span: 2 }
   ];
@@ -21843,7 +21847,8 @@ PAGES['data'] = pageImportExport;
    Accounts.html — the chart of accounts (owner, 24 Dec 2026):
    every account with its balance; click one for its entries;
    click an entry for its double entry and the record behind it.
-   View only: every figure is read from the records themselves.
+   Then receipts, journals and opening balances (stage 2), and
+   the trial balance, profit and loss and balance sheet.
    ============================================================= */
 
 const coaState = { from: '', to: '', projectId: '', showEmpty: false };
@@ -21877,6 +21882,9 @@ const COA_OPEN = {
   'Client bill': e => navigate('rar-bill', e.openId), 'Client payment': e => navigate('rar-bill', e.openId),
   'Guarantee payment': e => navigate('bgm-instrument', e.openId)
 };
+['Bank opening balance', 'Money received', 'Other payment', 'Bank transfer', 'Journal entry'].forEach(k => {
+  COA_OPEN[k] = e => navigate('journals', { search: e.ref });
+});
 ['Float expense', 'Cash issued to float', 'Cash returned from float', 'Float opening balance', 'Staff advance', 'Staff advance returned',
  'Float adjustment', 'Float transfer', 'Float payment later reversed'].forEach(k => { COA_OPEN[k] = e => navigate('cash-account', e.openId); });
 
@@ -21913,6 +21921,7 @@ async function pageChartOfAccounts(root) {
   const projects = await coaProjects();
   root.innerHTML =
     pageHead('Chart of Accounts', 'Every account and its balance, read from the records in PMS. Click an account for its entries.',
+      (can('accounts.post') ? '<button class="btn" id="coaAdd">+ Add account</button> ' : '') +
       '<button class="btn" id="coaPrint">Print</button> <button class="btn" id="coaExport">Export CSV</button>') +
     `<div id="coaSummary" class="stat-grid" style="margin-bottom:16px"></div><div id="coaWarn"></div>
      <div class="card"><div class="card-head">${coaFilters(projects,
@@ -21986,6 +21995,8 @@ async function pageChartOfAccounts(root) {
   };
 
   wireCoaFilters(load);
+  const add = document.getElementById('coaAdd');
+  if (add) add.onclick = () => openChartAccount(null, load);
   document.getElementById('coaEmpty').onchange = e => { coaState.showEmpty = e.target.checked; draw(); };
   document.getElementById('coaExport').onclick = () => {
     if (!d) return;
@@ -22046,9 +22057,11 @@ async function pageAccount(root, arg) {
     App.crumbsDrawn = false;   // the trail is drawn again with the account's own name
     document.getElementById('accHead').innerHTML = pageHead(`${a.code} ${a.name}` + (d.partyName ? ' — ' + d.partyName : ''),
       [a.section, a.note].filter(Boolean).join(' · '),
-      `<button class="btn" id="accBack">${partyId ? 'Whole account' : 'Chart of accounts'}</button>
+      `${a.added && can('accounts.post') ? '<button class="btn" id="accEdit">Rename or close</button>' : ''} <button class="btn" id="accBack">${partyId ? 'Whole account' : 'Chart of accounts'}</button>
        <button class="btn" id="accPrint">Print</button> <button class="btn" id="accExport">Export CSV</button>`);
     document.getElementById('accBack').onclick = () => partyId ? navigate('account', { id }) : navigate('accounts');
+    const ed = document.getElementById('accEdit');
+    if (ed) ed.onclick = () => openChartAccount(a, load);
     document.getElementById('accPrint').onclick = printAll;
     document.getElementById('accExport').onclick = exportAll;
     document.getElementById('accWarn').innerHTML = coaHiddenNote(d);
@@ -22152,6 +22165,349 @@ function openAccountEntry(e) {
   UI.modal({ title: e.ref, size: 'wide', body, footer });
 }
 
+/** Adds an account, or renames, closes or reopens one that was added. */
+function openChartAccount(a, done) {
+  const fields = (a ? [] : [{ name: 'Code', label: 'Code', required: true, placeholder: 'e.g. 5610',
+    hint: '1 assets, 2 liabilities, 3 capital, 4 income, 5 costs, then three digits' }])
+    .concat([{ name: 'Name', label: 'Account name', required: true }],
+      a ? [{ name: 'Status', label: 'Status', type: 'select', options: ['Active', 'Closed'] }] : []);
+  const body = UI.el('div');
+  const form = UI.form(fields, a ? { Name: a.name, Status: a.closed ? 'Closed' : 'Active' } : {});
+  body.appendChild(form);
+  UI.modal({ title: a ? `${a.code} ${a.name}` : 'Add an account', body, footer: [
+    { label: 'Cancel', onClick: m => m.close() },
+    { label: 'Save', class: 'btn-primary', onClick: async m => {
+      const data = UI.validate(form, fields);
+      if (!data) return;
+      m.busy(true);
+      try {
+        const res = await api('saveChartAccount', Object.assign({ ChartAccountID: a ? a.id : '' }, data));
+        m.close(); UI.success('Saved', res.message); done();
+      } catch (e) { m.busy(false); UI.error('Could not save the account', e.message); }
+    } }] });
+}
+
+/* ------------------------------------------------- RECEIPTS AND JOURNALS */
+
+const jnlState = { from: '', to: '', kind: '', status: 'Posted', search: '', page: 1 };
+const JNL_KINDS = [['Receipt', 'Money received'], ['Payment', 'Other payment'], ['Transfer', 'Bank transfer'], ['Journal', 'Journal entry'], ['Opening', 'Bank opening balance']];
+const today = () => new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10);   // Pakistan's day
+
+async function pageJournals(root, arg) {
+  if (arg && arg.search) Object.assign(jnlState, { from: '', to: '', kind: '', status: '', search: arg.search, page: 1 });
+  const post = can('accounts.post');
+  root.innerHTML = pageHead('Receipts & Journals', 'Bank opening balances, money received, and what no other screen records',
+      post ? `<button class="btn btn-primary" data-new="Receipt">+ Money received</button> <button class="btn" data-new="Payment">Other payment</button>
+        <button class="btn" data-new="Transfer">Bank transfer</button> <button class="btn" data-new="Journal">Journal</button>
+        <button class="btn" data-new="Opening">Bank opening balance</button>` : '') +
+    `<div class="card"><div class="card-head"><div class="filters">
+       <div class="field"><label for="jnSearch">Search</label><input class="input" id="jnSearch" placeholder="Number, account, reference"></div>
+       <div class="field"><label for="jnFrom">From</label><input class="input" type="date" id="jnFrom"></div>
+       <div class="field"><label for="jnTo">To</label><input class="input" type="date" id="jnTo"></div>
+       <div class="field"><label for="jnKind">Kind</label><select class="input" id="jnKind"><option value="">All kinds</option>
+         ${JNL_KINDS.map(k => `<option value="${k[0]}">${k[1]}</option>`).join('')}</select></div>
+       <div class="field"><label for="jnStatus">Status</label><select class="input" id="jnStatus"><option value="">All</option><option>Posted</option><option>Reversed</option></select></div>
+     </div></div><div id="jnTable">${UI.loadingState()}</div><div id="jnPager"></div></div>`;
+  const load = async () => {
+    const host = document.getElementById('jnTable');
+    if (!host) return;
+    host.innerHTML = UI.loadingState();
+    let d;
+    try { d = (await api('listJournals', jnlState)).data; }
+    catch (e) {
+      host.innerHTML = UI.errorState(e.message, 'jnRetry');
+      const b = document.getElementById('jnRetry');
+      if (b) b.onclick = load;
+      return;
+    }
+    if (!host.isConnected) return;
+    UI.table(host, {
+      rows: d.rows, empty: UI.emptyState('No entries', 'Nothing matches these filters.'),
+      columns: [
+        { key: 'Date', label: 'Date', render: r => UI.esc(UI.fmt.date(r.Date)) },
+        { key: 'JournalID', label: 'Entry', render: r => `<strong class="mono">${UI.esc(r.JournalID)}</strong>${r.Status === 'Reversed' ? ' ' + UI.badge('Reversed', 'red') : ''}
+            <br><span class="muted">${UI.esc(r.KindLabel)}</span>` },
+        { key: 'Description', label: 'Particulars', render: r => `${UI.esc(r.Description)}` + (r.Reference || r.Project ? `<br><span class="muted">${UI.esc([r.Reference, r.Project].filter(Boolean).join(' · '))}</span>` : '') +
+            (r.ReversalReason ? `<br><span class="muted">Reversed by ${UI.esc(r.ReversedBy)}: ${UI.esc(r.ReversalReason)}</span>` : '') },
+        { key: 'Lines', label: 'Accounts', render: r => r.Lines.map(l => `${l.Debit ? 'Dr' : 'Cr'} ${UI.esc(l.Account)} <span class="muted">${UI.fmt.number(l.Debit || l.Credit)}</span>`).join('<br>') },
+        { key: 'Amount', label: 'Amount', align: 'right', render: r => `<strong>${UI.fmt.number(r.Amount)}</strong>` },
+        { key: 'actions', label: '', align: 'right', render: r => `<div class="row-actions"><button class="btn btn-sm" data-jprint="${UI.esc(r.JournalID)}">Print</button>` +
+            (d.canPost && r.Status === 'Posted' ? `<button class="btn btn-sm btn-ghost" data-jrev="${UI.esc(r.JournalID)}">Reverse</button>` : '') + '</div>' }]
+    });
+    host.querySelectorAll('[data-jprint]').forEach(b => { b.onclick = () => printJournal(d.rows.find(r => r.JournalID === b.dataset.jprint)); });
+    host.querySelectorAll('[data-jrev]').forEach(b => {
+      b.onclick = () => openReasonModal({ title: 'Reverse ' + b.dataset.jrev, label: 'Why is it being reversed?', confirmLabel: 'Reverse it', danger: true,
+        intro: 'It leaves every account and statement. It stays on this list, marked Reversed.',
+        onConfirm: async reason => { const res = await api('reverseJournal', b.dataset.jrev, reason); UI.success('Reversed', res.message); load(); } });
+    });
+    UI.pager(document.getElementById('jnPager'), { page: d.page, totalPages: d.totalPages, total: d.total, pageSize: d.pageSize,
+      onPage: p => { jnlState.page = p; load(); } });
+  };
+  [['jnFrom', 'from'], ['jnTo', 'to'], ['jnKind', 'kind'], ['jnStatus', 'status']].forEach(([id, key]) => {
+    const el = document.getElementById(id);
+    el.value = jnlState[key];
+    el.onchange = e => { jnlState[key] = e.target.value; jnlState.page = 1; load(); };
+  });
+  const s = document.getElementById('jnSearch');
+  s.value = jnlState.search;
+  let wait;
+  s.oninput = e => { clearTimeout(wait); wait = setTimeout(() => { jnlState.search = e.target.value; jnlState.page = 1; load(); }, 300); };
+  root.querySelectorAll('[data-new]').forEach(b => {
+    b.onclick = async () => {
+      let setup;
+      b.disabled = true;
+      try { setup = (await api('getJournalSetup')).data; }
+      catch (e) { UI.error('Could not open the form', e.message); return; }
+      finally { b.disabled = false; }
+      const k = b.dataset.new;
+      if (k === 'Opening') openBankOpening(setup, load);
+      else if (k === 'Journal') openJournalForm(setup, await coaProjects(), load);
+      else openMoneyForm(k, setup, await coaProjects(), load);
+    };
+  });
+  await load();
+}
+
+const jnlOptions = (list, blank) => `<option value="">${UI.esc(blank)}</option>` + [...new Set(list.map(a => a.section))].map(s =>
+  `<optgroup label="${UI.esc(s)}">${list.filter(a => a.section === s).map(a => `<option value="${UI.esc(a.id)}">${UI.esc(a.code)} ${UI.esc(a.name)}</option>`).join('')}</optgroup>`).join('');
+const jnlField = (id, label, inner, hint) => `<div class="field"><label for="${id}">${label}</label>${inner}${hint ? `<div class="hint muted" style="font-size:12px">${hint}</div>` : ''}</div>`;
+const jnlVal = id => document.getElementById(id).value;
+const jnlProject = projects => `<select class="input" id="jfProject"><option value="">No project (whole company)</option>
+  ${projects.map(p => `<option value="${UI.esc(p.ProjectID)}">${UI.esc(p.ProjectName)}</option>`).join('')}</select>`;
+
+async function jnlSave(m, title, fn, done) {
+  m.busy(true);
+  try { const res = await fn(); m.close(); UI.success(title, res.message); done(); }
+  catch (e) { m.busy(false); UI.error('Could not post it', e.message); }
+}
+
+/** Money received, another payment, or a transfer: one amount from one account to another. */
+function openMoneyForm(kind, setup, projects, done) {
+  const money = setup.accounts.filter(a => a.money && a.id !== '1190'), other = setup.accounts.filter(a => !a.money);
+  const t = { Receipt: ['Money received', 'Received in', money, 'What it is', other, 'e.g. client payment: 1400; client advance: 2600; loan: 2700; owner\'s money: 3000'],
+              Payment: ['Other payment', 'Paid from', money, 'What it is for', other, 'Vendors, subcontractors, salaries, floats and tax are paid on their own screens'],
+              Transfer: ['Bank transfer', 'From', money, 'To', money, ''] }[kind];
+  const body = UI.el('div');
+  body.innerHTML = `<div class="form-grid">
+    ${jnlField('jfDate', 'Date *', `<input class="input" type="date" id="jfDate" max="${today()}" value="${today()}">`)}
+    ${jnlField('jfAmount', 'Amount *', '<input class="input" type="number" min="0" step="0.01" id="jfAmount">')}
+    ${jnlField('jfBank', t[1] + ' *', `<select class="input" id="jfBank">${jnlOptions(t[2], 'Choose')}</select>`)}
+    ${jnlField('jfOther', t[3] + ' *', `<select class="input" id="jfOther">${jnlOptions(t[4], 'Choose')}</select>`, t[5])}
+    ${jnlField('jfProject', 'Project', jnlProject(projects))}
+    ${jnlField('jfRef', 'Cheque / reference', '<input class="input" id="jfRef">')}
+    <div class="field span-2"><label for="jfDesc">Description *</label><input class="input" id="jfDesc"></div></div>
+    ${kind === 'Receipt' ? '<p class="muted" style="font-size:12.5px">A payment against a certified RAR / IPC is recorded on the bill itself, not here, or it will count twice.</p>' : ''}`;
+  UI.modal({ title: t[0], size: 'wide', body, footer: [
+    { label: 'Cancel', onClick: m => m.close() },
+    { label: 'Post', class: 'btn-primary', onClick: m => {
+      const amount = Number(jnlVal('jfAmount'));
+      if (!(amount > 0) || !jnlVal('jfBank') || !jnlVal('jfOther') || !jnlVal('jfDesc').trim()) { UI.warn('Not complete', 'Fill in the fields marked *.'); return; }
+      const bank = { AccountID: jnlVal('jfBank') }, against = { AccountID: jnlVal('jfOther') };
+      const [dr, cr] = kind === 'Receipt' ? [bank, against] : [against, bank];
+      jnlSave(m, t[0], () => api('postJournal', { Kind: kind, JournalDate: jnlVal('jfDate'), ProjectID: jnlVal('jfProject'), Reference: jnlVal('jfRef'),
+        Description: jnlVal('jfDesc'), Lines: [Object.assign(dr, { Debit: amount }), Object.assign(cr, { Credit: amount })] }), done);
+    } }] });
+}
+
+function openJournalForm(setup, projects, done) {
+  const body = UI.el('div');
+  const line = () => `<tr><td><select class="input" data-l="AccountID">${jnlOptions(setup.accounts, 'Choose')}</select></td>
+    <td><input class="input" type="number" min="0" step="0.01" data-l="Debit" aria-label="Debit"></td>
+    <td><input class="input" type="number" min="0" step="0.01" data-l="Credit" aria-label="Credit"></td>
+    <td><input class="input" data-l="Remarks" aria-label="Remarks"></td><td><button class="btn btn-sm btn-ghost" data-del aria-label="Remove line">×</button></td></tr>`;
+  body.innerHTML = `<div class="form-grid">
+    ${jnlField('jfDate', 'Date *', `<input class="input" type="date" id="jfDate" max="${today()}" value="${today()}">`)}
+    ${jnlField('jfProject', 'Project', jnlProject(projects))}
+    ${jnlField('jfDesc', 'Description *', '<input class="input" id="jfDesc">')}
+    ${jnlField('jfRef', 'Reference', '<input class="input" id="jfRef">')}</div>
+    <div class="table-wrap mt-16"><table class="data lines"><thead><tr><th style="width:38%">Account</th><th class="num">Debit</th><th class="num">Credit</th><th>Remarks</th><th></th></tr></thead>
+      <tbody id="jfLines">${line()}${line()}</tbody></table></div>
+    <div class="flex gap-8 mt-8" style="align-items:center"><button class="btn btn-sm" id="jfAdd">+ Add line</button><span id="jfTotal" class="muted"></span></div>
+    <p class="muted" style="font-size:12.5px">Accounts that follow a ledger (vendors, subcontractors, stock, floats, payroll, tax withheld) are not listed: enter those on their own screens.</p>`;
+  const read = () => [...body.querySelectorAll('#jfLines tr')].map(tr => {
+    const o = {};
+    tr.querySelectorAll('[data-l]').forEach(x => { o[x.dataset.l] = x.value; });
+    o.Debit = Number(o.Debit) || 0; o.Credit = Number(o.Credit) || 0;
+    return o;
+  }).filter(l => l.AccountID || l.Debit || l.Credit);
+  const total = () => {
+    const l = read(), dr = l.reduce((s, x) => s + x.Debit, 0), cr = l.reduce((s, x) => s + x.Credit, 0);
+    body.querySelector('#jfTotal').textContent = `Debit ${UI.fmt.number(dr)} · Credit ${UI.fmt.number(cr)}` +
+      (Math.abs(dr - cr) < 0.005 ? ' · agrees' : ` · differs by ${UI.fmt.number(Math.abs(dr - cr))}`);
+  };
+  body.oninput = total;
+  body.onclick = e => {
+    if (e.target.id === 'jfAdd') { e.preventDefault(); body.querySelector('#jfLines').insertAdjacentHTML('beforeend', line()); }
+    if (e.target.hasAttribute('data-del')) { e.preventDefault(); e.target.closest('tr').remove(); total(); }
+  };
+  total();
+  UI.modal({ title: 'Journal entry', size: 'wide', body, footer: [
+    { label: 'Cancel', onClick: m => m.close() },
+    { label: 'Post', class: 'btn-primary', onClick: m => jnlSave(m, 'Journal entry', () => api('postJournal', { Kind: 'Journal', JournalDate: jnlVal('jfDate'),
+      ProjectID: jnlVal('jfProject'), Reference: jnlVal('jfRef'), Description: jnlVal('jfDesc'), Lines: read() }), done) }] });
+}
+
+/** The balance on the bank's statement: PMS works out what to post, and shows it first. */
+function openBankOpening(setup, done) {
+  const banks = setup.accounts.filter(a => a.id.indexOf('BANK:') === 0 || a.id === '1195');
+  const body = UI.el('div');
+  body.innerHTML = `<p style="margin-top:0">Type the balance on the bank statement at the end of a day. Payments already in PMS up to that day are taken into account,
+      so nothing is counted twice.</p>
+    <div class="form-grid">
+    ${jnlField('jfBank', 'Bank *', `<select class="input" id="jfBank"><option value="">Choose</option>${banks.map(a =>
+      `<option value="${UI.esc(a.id)}"${a.opened ? ' disabled' : ''}>${UI.esc(a.name)}${a.opened ? ' (entered)' : ''}</option>`).join('')}</select>`)}
+    ${jnlField('jfDate', 'At the end of *', `<input class="input" type="date" id="jfDate" max="${today()}">`)}
+    ${jnlField('jfBalance', 'Balance on the statement *', '<input class="input" type="number" step="0.01" id="jfBalance">', 'With a minus if overdrawn')}
+    ${jnlField('jfRef', 'Reference', '<input class="input" id="jfRef" placeholder="Statement number">')}</div><div id="jfPreview" class="mt-8"></div>`;
+  const data = () => ({ AccountID: jnlVal('jfBank'), JournalDate: jnlVal('jfDate'), Balance: jnlVal('jfBalance'), Reference: jnlVal('jfRef') });
+  let shownFor = '';
+  const key = () => { const d = data(); return [d.AccountID, d.JournalDate, d.Balance].join('|'); };
+  UI.modal({ title: 'Bank opening balance', size: 'wide', body, footer: [
+    { label: 'Cancel', onClick: m => m.close() },
+    { label: 'Check, then post', class: 'btn-primary', onClick: async m => {
+      const d = data();
+      if (!d.AccountID || !d.JournalDate || d.Balance === '') { UI.warn('Not complete', 'Fill in the fields marked *.'); return; }
+      if (shownFor === key()) { jnlSave(m, 'Bank opening balance', () => api('setOpeningBalance', d), done); return; }
+      m.busy(true);
+      try {
+        const p = (await api('setOpeningBalance', Object.assign({ Preview: true }, d))).data;
+        shownFor = key();
+        body.querySelector('#jfPreview').innerHTML = `<div class="banner banner-info"><div>Through PMS up to that day: <strong>${drCrText(p.moved)}</strong>.
+          Will be posted: <strong>${drCrText(p.amount)}</strong>, so the account reads <strong>${UI.fmt.number(Number(d.Balance))}</strong> at the end of that day.
+          Press the button again to post.</div></div>`;
+      } catch (e) { UI.error('Could not work it out', e.message); }
+      finally { m.busy(false); }
+    } }] });
+}
+
+function printJournal(r) {
+  const n = v => v ? UI.fmt.number(v) : '';
+  UI.print.send(UI.print.page({ title: r.KindLabel, meta: [r.JournalID, UI.fmt.date(r.Date)],
+    body: `<dl class="kv"><dt>Entry</dt><dd>${UI.esc(r.JournalID)}${r.Status === 'Reversed' ? ' — REVERSED: ' + UI.esc(r.ReversalReason) : ''}</dd><dt>Date</dt><dd>${UI.esc(UI.fmt.date(r.Date))}</dd>
+        <dt>Project</dt><dd>${UI.esc(r.Project || 'Whole company')}</dd>${r.Reference ? `<dt>Reference</dt><dd>${UI.esc(r.Reference)}</dd>` : ''}<dt>Description</dt><dd>${UI.esc(r.Description)}</dd></dl>
+      <table><thead><tr><th>Code</th><th>Account</th><th>Remarks</th><th class="r">Debit</th><th class="r">Credit</th></tr></thead>
+      <tbody>${r.Lines.map(l => `<tr><td>${UI.esc(l.Code)}</td><td>${UI.esc(l.Account)}</td><td>${UI.esc(l.Remarks)}</td><td class="r">${n(l.Debit)}</td><td class="r">${n(l.Credit)}</td></tr>`).join('')}</tbody>
+      <tfoot><tr class="total"><td colspan="3">Total</td><td class="r">${n(r.Amount)}</td><td class="r">${n(r.Amount)}</td></tr></tfoot></table>
+      <p>In words: <strong>${UI.esc(amountInWords(r.Amount))}</strong></p><p class="muted">Prepared by ${UI.esc(r.PreparedBy)}</p>`,
+    signatures: ['Prepared by', 'Checked by', 'Approved by'], styles: UI.print.docStyles() }));
+}
+
+/* ------------------------------------------------- STATEMENTS */
+
+/** The financial year runs from July (Pakistan). */
+const yearStart = () => { const t = today(), y = Number(t.slice(0, 4)); return (t.slice(5) >= '07-01' ? y : y - 1) + '-07-01'; };
+const stState = { kind: 'TRIAL', from: '', to: '', projectId: '' };
+const ST_KINDS = { TRIAL: 'Trial balance', PROFIT: 'Profit and loss', POSITION: 'Balance sheet' };
+const inBrackets = v => v < 0 ? '(' + UI.fmt.number(-v) + ')' : UI.fmt.number(v);
+
+/** One statement as rows [style, code, label, figure, second figure, account id]; the page, the print and the file all draw these. */
+function statementRows(d) {
+  const out = [];
+  const part = (title, p) => {
+    out.push(['head', '', title]);
+    let g = '';
+    p.rows.forEach(r => {
+      if (r.group !== g) { g = r.group; if (g !== title) out.push(['group', '', g]); }
+      out.push(['', r.code, r.name, r.amount, null, r.id]);
+    });
+    out.push(['total', '', 'Total ' + title.toLowerCase(), p.total]);
+  };
+  if (d.kind === 'TRIAL') {
+    let s = '';
+    d.rows.forEach(r => { if (r.section !== s) { s = r.section; out.push(['head', '', s]); } out.push(['', r.code, r.name, r.debit, r.credit, r.id]); });
+    out.push(['total', '', 'Total', d.totals.debit, d.totals.credit]);
+  } else if (d.kind === 'PROFIT') {
+    part('Income', d.income); part('Costs', d.costs);
+    out.push(['total', '', d.profit < 0 ? 'Loss for the period' : 'Profit for the period', d.profit]);
+  } else {
+    part('Assets', d.assets); part('Liabilities', d.liabilities); part('Capital', d.capital);
+    out.push(['', '', d.profit < 0 ? 'Loss to date' : 'Profit to date', d.profit]);
+    out.push(['total', '', 'Liabilities, capital and result', d.totals.claims]);
+  }
+  return out;
+}
+
+async function pageStatements(root) {
+  const projects = await coaProjects();
+  if (!stState.to) stState.to = today();
+  if (!stState.from) stState.from = yearStart();
+  root.innerHTML = pageHead('Financial Statements', 'Trial balance, profit and loss, and balance sheet, from the chart of accounts',
+      '<button class="btn" id="stPrint">Print</button> <button class="btn" id="stExport">Export CSV</button>') +
+    `<div class="card"><div class="card-head"><div class="filters">
+       <div class="field"><label for="stKind">Statement</label><select class="input" id="stKind">${Object.keys(ST_KINDS).map(k => `<option value="${k}">${ST_KINDS[k]}</option>`).join('')}</select></div>
+       <div class="field" id="stFromBox"><label for="stFrom">From</label><input class="input" type="date" id="stFrom"></div>
+       <div class="field"><label for="stTo" id="stToLabel">To</label><input class="input" type="date" id="stTo"></div>
+       <div class="field" id="stProjectBox"><label for="stProject">Project</label><select class="input" id="stProject"><option value="">All projects</option>
+         ${projects.map(p => `<option value="${UI.esc(p.ProjectID)}">${UI.esc(p.ProjectName)}</option>`).join('')}</select></div>
+     </div></div><div id="stNotes"></div><div id="stTable">${UI.loadingState()}</div></div>`;
+  let d = null;
+  const period = () => d.kind === 'PROFIT' ? `${d.from ? UI.fmt.date(d.from) : 'Start'} to ${UI.fmt.date(d.to || today())}` : 'As at ' + UI.fmt.date(d.to || today());
+  const show = v => v === null || v === undefined ? '' : d.kind === 'TRIAL' ? (v ? UI.fmt.number(v) : '') : inBrackets(v);
+  const load = async () => {
+    const host = document.getElementById('stTable');
+    if (!host) return;
+    document.getElementById('stFromBox').style.display = stState.kind === 'PROFIT' ? '' : 'none';
+    document.getElementById('stProjectBox').style.display = stState.kind === 'POSITION' ? 'none' : '';
+    document.getElementById('stToLabel').textContent = stState.kind === 'PROFIT' ? 'To' : 'As at';
+    host.innerHTML = UI.loadingState();
+    const asked = JSON.stringify(stState);
+    try {
+      const got = (await api('getFinancialStatement', stState.kind, { from: stState.from, to: stState.to, projectId: stState.projectId })).data;
+      if (asked !== JSON.stringify(stState)) return;   // changed while it was being worked out
+      d = got;
+    } catch (e) {
+      d = null;
+      document.getElementById('stNotes').innerHTML = '';
+      host.innerHTML = UI.errorState(e.message, 'stRetry');
+      const b = document.getElementById('stRetry');
+      if (b) b.onclick = load;
+      return;
+    }
+    if (!host.isConnected) return;
+    const two = d.kind === 'TRIAL';
+    document.getElementById('stNotes').innerHTML = d.notes.length ? `<div class="banner banner-warn" style="margin:12px 16px"><div>${d.notes.map(UI.esc).join('<br>')}</div></div>` : '';
+    host.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th style="width:110px">Code</th><th>Account</th><th class="num">${two ? 'Debit' : 'Amount'}</th>${two ? '<th class="num">Credit</th>' : ''}</tr></thead><tbody>` +
+      statementRows(d).map(([style, code, label, a, b, id]) => {
+        const strong = style === 'head' || style === 'total', w = x => strong ? `<strong>${x}</strong>` : x;
+        return `<tr${style === 'head' ? ' style="background:var(--surface-2)"' : ''}><td class="mono">${UI.esc(code)}</td>
+          <td${style === 'group' ? ' class="muted" style="font-size:12px"' : ''}>${id ? `<a href="#" class="link" data-acc="${UI.esc(id)}">${UI.esc(label)}</a>` : w(UI.esc(label))}</td>
+          <td class="right">${w(show(a))}</td>${two ? `<td class="right">${w(show(b))}</td>` : ''}</tr>`;
+      }).join('') + '</tbody></table></div>';
+    host.querySelectorAll('[data-acc]').forEach(x => {
+      x.onclick = e => {
+        e.preventDefault();
+        Object.assign(coaState, { from: d.kind === 'PROFIT' ? d.from : '', to: d.to, projectId: d.projectId });
+        Object.assign(coaEntry, { page: 1, search: '' });
+        navigate('account', { id: x.dataset.acc });
+      };
+    });
+  };
+  [['stKind', 'kind'], ['stFrom', 'from'], ['stTo', 'to'], ['stProject', 'projectId']].forEach(([id, key]) => {
+    const el = document.getElementById(id);
+    el.value = stState[key];
+    el.onchange = e => { stState[key] = e.target.value; load(); };
+  });
+  document.getElementById('stExport').onclick = () => {
+    if (!d) return;
+    coaCsv(`${ST_KINDS[d.kind]}.csv`, [[ST_KINDS[d.kind], period()], ['Code', 'Account'].concat(d.kind === 'TRIAL' ? ['Debit', 'Credit'] : ['Amount'])]
+      .concat(statementRows(d).map(r => [r[1], r[2], r[3]].concat(d.kind === 'TRIAL' ? [r[4]] : [])), d.notes.map(n => ['Note', n])));
+  };
+  document.getElementById('stPrint').onclick = () => {
+    if (!d) return;
+    const two = d.kind === 'TRIAL';
+    UI.print.send(UI.print.page({ title: ST_KINDS[d.kind], meta: [period()],
+      body: `<dl class="kv"><dt>${d.kind === 'PROFIT' ? 'Period' : 'Date'}</dt><dd>${UI.esc(period())}</dd>${d.kind === 'POSITION' ? '' : `<dt>Project</dt><dd>${UI.esc(coaPicked('stProject') || 'All projects')}</dd>`}</dl>
+        <table><thead><tr><th>Code</th><th>Account</th><th class="r">${two ? 'Debit' : 'Amount (Rs)'}</th>${two ? '<th class="r">Credit</th>' : ''}</tr></thead><tbody>
+        ${statementRows(d).map(([style, code, label, a, b]) => `<tr${style === 'total' ? ' class="total"' : ''}><td>${UI.esc(code)}</td><td>${style === 'head' ? `<strong>${UI.esc(label)}</strong>` : UI.esc(label)}</td>
+          <td class="r">${show(a)}</td>${two ? `<td class="r">${show(b)}</td>` : ''}</tr>`).join('')}</tbody></table>
+        ${d.notes.length ? `<p class="muted">${d.notes.map(UI.esc).join('<br>')}</p>` : ''}`,
+      signatures: ['Prepared by', 'Checked by', 'Approved by'], styles: UI.print.docStyles() + '@page{size:A4} body{font-size:11px} tr{break-inside:avoid} tr.total td{font-weight:700}' }));
+  };
+  await load();
+}
+
+PAGES['journals'] = pageJournals;
+PAGES['statements'] = pageStatements;
 PAGES['accounts'] = pageChartOfAccounts;
 PAGES['account'] = pageAccount;
 </script>
@@ -22548,7 +22904,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'e42ba21d77a6';
+window.PMS_BUILD = 'd6a5a45a5b20';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
