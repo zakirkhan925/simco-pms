@@ -21899,7 +21899,7 @@ function coaProjectPicker(id, projects, state, reload) {
     panel.innerHTML = `<input class="input" type="search" placeholder="Search projects" aria-label="Search projects" style="width:100%">
       <div style="max-height:280px;overflow:auto;margin:8px 0">${items.map(i => `<label class="checkbox" data-name="${UI.esc(i.name.toLowerCase())}" style="display:flex;padding:6px 2px">
         <input type="checkbox" value="${UI.esc(i.id)}"> <span>${UI.esc(i.name)}</span></label>`).join('')}</div>
-      <div class="flex gap-8" style="justify-content:space-between"><button type="button" class="btn btn-sm" data-all>All projects</button><button type="button" class="btn btn-sm btn-primary" data-done>Done</button></div>`;
+      <div class="flex gap-8" style="justify-content:space-between"><span><button type="button" class="btn btn-sm" data-all>All projects</button> <button type="button" class="btn btn-sm" data-every>Tick all</button></span><button type="button" class="btn btn-sm btn-primary" data-done>Done</button></div>`;
     host.appendChild(panel);
     btn.setAttribute('aria-expanded', 'true');
     const boxes = [...panel.querySelectorAll('input[type=checkbox]')], c = chosen();
@@ -21913,6 +21913,8 @@ function coaProjectPicker(id, projects, state, reload) {
       panel.querySelectorAll('[data-name]').forEach(l => { l.style.display = w.every(x => l.dataset.name.includes(x)) ? 'flex' : 'none'; });
     };
     panel.querySelector('[data-all]').onclick = () => { state.projectId = ''; show(); close(); };
+    // Those the search shows, so a word typed can tick a group of projects.
+    panel.querySelector('[data-every]').onclick = () => { boxes.forEach(b => { if (b.closest('[data-name]').style.display !== 'none') b.checked = true; }); boxes[0].onchange(); };
     panel.querySelector('[data-done]').onclick = close;
     panel.onkeydown = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); btn.focus(); } };
     document.addEventListener('mousedown', outside, true);
@@ -22477,7 +22479,7 @@ const stState = { kind: 'TRIAL', from: '', to: '', projectId: '' };
 const ST_KINDS = { TRIAL: 'Trial balance', PROFIT: 'Profit and loss', POSITION: 'Balance sheet' };
 const inBrackets = v => v < 0 ? '(' + UI.fmt.number(-v) + ')' : UI.fmt.number(v);
 
-/** One statement as rows [style, code, label, figure, second figure, account id]; the page, the print and the file all draw these. */
+/** One statement as rows [style, code, label, figure, second figure, account id, figure of each project]; the page, the print and the file all draw these. */
 function statementRows(d) {
   const out = [];
   const part = (title, p) => {
@@ -22485,17 +22487,17 @@ function statementRows(d) {
     let g = '';
     p.rows.forEach(r => {
       if (r.group !== g) { g = r.group; if (g !== title) out.push(['group', '', g]); }
-      out.push(['', r.code, r.name, r.amount, null, r.id]);
+      out.push(['', r.code, r.name, r.amount, null, r.id, r.by]);
     });
-    out.push(['total', '', 'Total ' + title.toLowerCase(), p.total]);
+    out.push(['total', '', 'Total ' + title.toLowerCase(), p.total, null, '', p.by]);
   };
   if (d.kind === 'TRIAL') {
     let s = '';
-    d.rows.forEach(r => { if (r.section !== s) { s = r.section; out.push(['head', '', s]); } out.push(['', r.code, r.name, r.debit, r.credit, r.id]); });
-    out.push(['total', '', 'Total', d.totals.debit, d.totals.credit]);
+    d.rows.forEach(r => { if (r.section !== s) { s = r.section; out.push(['head', '', s]); } out.push(['', r.code, r.name, r.debit, r.credit, r.id, r.by]); });
+    out.push(['total', '', 'Total', d.totals.debit, d.totals.credit, '', d.totals.by]);
   } else if (d.kind === 'PROFIT') {
     part('Income', d.income); part('Costs', d.costs);
-    out.push(['total', '', d.profit < 0 ? 'Loss for the period' : 'Profit for the period', d.profit]);
+    out.push(['total', '', d.profit < 0 ? 'Loss for the period' : 'Profit for the period', d.profit, null, '', d.profitBy]);
   } else {
     part('Assets', d.assets); part('Liabilities', d.liabilities); part('Capital', d.capital);
     out.push(['', '', d.profit < 0 ? 'Loss to date' : 'Profit to date', d.profit]);
@@ -22519,6 +22521,13 @@ async function pageStatements(root) {
   let d = null;
   const period = () => d.kind === 'PROFIT' ? `${d.from ? UI.fmt.date(d.from) : 'Start'} to ${UI.fmt.date(d.to || today())}` : 'As at ' + UI.fmt.date(d.to || today());
   const show = v => v === null || v === undefined ? '' : d.kind === 'TRIAL' ? (v ? UI.fmt.number(v) : '') : inBrackets(v);
+  // Two projects or more stand side by side, each in its own column (owner, 24 Dec 2026), then the total of them.
+  const columns = () => d.columns || [];
+  const heads = () => columns().map(c => coaNames(c, projects)).concat(d.kind === 'TRIAL' ? ['Debit', 'Credit'] : [columns().length ? 'Total' : 'Amount']);
+  const figures = r => {
+    const [style, , , a, b, , by] = r, blank = style === 'head' || style === 'group';
+    return columns().map((c, i) => blank || !by ? '' : by[i] ? inBrackets(by[i]) : '—').concat([show(a)], d.kind === 'TRIAL' ? [show(b)] : []);
+  };
   const load = async () => {
     const host = document.getElementById('stTable');
     if (!host) return;
@@ -22540,19 +22549,22 @@ async function pageStatements(root) {
       return;
     }
     if (!host.isConnected) return;
-    const two = d.kind === 'TRIAL';
+    const cols = columns();
+    const stay = 'position:sticky;left:0;z-index:1;background:';   // the account stays in sight while many projects are scrolled across
     document.getElementById('stNotes').innerHTML = d.notes.length ? `<div class="banner banner-warn" style="margin:12px 16px"><div>${d.notes.map(UI.esc).join('<br>')}</div></div>` : '';
-    host.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th style="width:110px">Code</th><th>Account</th><th class="num">${two ? 'Debit' : 'Amount'}</th>${two ? '<th class="num">Credit</th>' : ''}</tr></thead><tbody>` +
-      statementRows(d).map(([style, code, label, a, b, id]) => {
+    host.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th style="width:${cols.length ? 70 : 110}px">Code</th><th${cols.length ? ' style="min-width:190px;' + stay + 'var(--surface)"' : ''}>Account</th>${heads().map((h, i) =>
+        `<th class="num"${i < cols.length ? ' style="white-space:normal;min-width:120px"' : ''}>${UI.esc(h)}</th>`).join('')}</tr></thead><tbody>` +
+      statementRows(d).map(r => {
+        const [style, code, label, , , id] = r;
         const strong = style === 'head' || style === 'total', w = x => strong ? `<strong>${x}</strong>` : x;
-        return `<tr${style === 'head' ? ' style="background:var(--surface-2)"' : ''}><td class="mono">${UI.esc(code)}</td>
-          <td${style === 'group' ? ' class="muted" style="font-size:12px"' : ''}>${id ? `<a href="#" class="link" data-acc="${UI.esc(id)}">${UI.esc(label)}</a>` : w(UI.esc(label))}</td>
-          <td class="right">${w(show(a))}</td>${two ? `<td class="right">${w(show(b))}</td>` : ''}</tr>`;
-      }).join('') + '</tbody></table></div>';
+        return `<tr${style === 'head' ? ' style="background:var(--surface-2)"' : ''}><td class="mono" style="white-space:nowrap">${UI.esc(code)}</td>
+          <td${style === 'group' ? ' class="muted"' : ''} style="${style === 'group' ? 'font-size:12px;' : ''}${cols.length ? stay + (style === 'head' ? 'var(--surface-2)' : 'var(--surface)') : ''}">${id ? `<a href="#" class="link" data-acc="${UI.esc(id)}">${UI.esc(label)}</a>` : w(UI.esc(label))}</td>
+          ${figures(r).map((f, i) => `<td class="right">${i < cols.length && id && f !== '—' ? `<a href="#" class="link" title="The entries on this project" data-acc="${UI.esc(id)}" data-col="${i}">${f}</a>` : w(f)}</td>`).join('')}</tr>`;
+      }).join('') + '</tbody></table></div>' + (cols.length && d.kind === 'TRIAL' ? '<p class="muted" style="font-size:12.5px;margin:12px 16px">In a project\'s column a credit is in brackets.</p>' : '');
     host.querySelectorAll('[data-acc]').forEach(x => {
       x.onclick = e => {
         e.preventDefault();
-        Object.assign(coaState, { from: d.kind === 'PROFIT' ? d.from : '', to: d.to, projectId: d.projectId });
+        Object.assign(coaState, { from: d.kind === 'PROFIT' ? d.from : '', to: d.to, projectId: x.dataset.col ? cols[Number(x.dataset.col)] : d.projectId });
         Object.assign(coaEntry, { page: 1, search: '' });
         navigate('account', { id: x.dataset.acc });
       };
@@ -22566,19 +22578,19 @@ async function pageStatements(root) {
   coaProjectPicker('stProject', projects, stState, load);
   document.getElementById('stExport').onclick = () => {
     if (!d) return;
-    coaCsv(`${ST_KINDS[d.kind]}.csv`, [[ST_KINDS[d.kind], period()], ...(d.kind === 'POSITION' ? [] : [['Projects', coaNames(d.projectId, projects)]]), ['Code', 'Account'].concat(d.kind === 'TRIAL' ? ['Debit', 'Credit'] : ['Amount'])]
-      .concat(statementRows(d).map(r => [r[1], r[2], r[3]].concat(d.kind === 'TRIAL' ? [r[4]] : [])), d.notes.map(n => ['Note', n])));
+    coaCsv(`${ST_KINDS[d.kind]}.csv`, [[ST_KINDS[d.kind], period()], ...(d.kind === 'POSITION' ? [] : [['Projects', coaNames(d.projectId, projects)]]), ['Code', 'Account'].concat(heads())]
+      .concat(statementRows(d).map(r => [r[1], r[2]].concat(columns().map((c, i) => r[6] ? r[6][i] : ''), [r[3]], d.kind === 'TRIAL' ? [r[4]] : [])), d.notes.map(n => ['Note', n])));
   };
   document.getElementById('stPrint').onclick = () => {
     if (!d) return;
-    const two = d.kind === 'TRIAL';
+    const n = columns().length;   // many projects: the page turned, the type smaller
     UI.print.send(UI.print.page({ title: ST_KINDS[d.kind], meta: [period()],
-      body: `<dl class="kv"><dt>${d.kind === 'PROFIT' ? 'Period' : 'Date'}</dt><dd>${UI.esc(period())}</dd>${d.kind === 'POSITION' ? '' : `<dt>Project</dt><dd>${UI.esc(coaNames(d.projectId, projects))}</dd>`}</dl>
-        <table><thead><tr><th>Code</th><th>Account</th><th class="r">${two ? 'Debit' : 'Amount (Rs)'}</th>${two ? '<th class="r">Credit</th>' : ''}</tr></thead><tbody>
-        ${statementRows(d).map(([style, code, label, a, b]) => `<tr${style === 'total' ? ' class="total"' : ''}><td>${UI.esc(code)}</td><td>${style === 'head' ? `<strong>${UI.esc(label)}</strong>` : UI.esc(label)}</td>
-          <td class="r">${show(a)}</td>${two ? `<td class="r">${show(b)}</td>` : ''}</tr>`).join('')}</tbody></table>
-        ${d.notes.length ? `<p class="muted">${d.notes.map(UI.esc).join('<br>')}</p>` : ''}`,
-      signatures: ['Prepared by', 'Checked by', 'Approved by'], styles: UI.print.docStyles() + '@page{size:A4} body{font-size:11px} tr{break-inside:avoid} tr.total td{font-weight:700}' }));
+      body: `<dl class="kv"><dt>${d.kind === 'PROFIT' ? 'Period' : 'Date'}</dt><dd>${UI.esc(period())}</dd>${d.kind === 'POSITION' || n ? '' : `<dt>Project</dt><dd>${UI.esc(coaNames(d.projectId, projects))}</dd>`}</dl>
+        <table><thead><tr><th>Code</th><th>Account</th>${heads().map(h => `<th class="r">${UI.esc(h === 'Amount' ? 'Amount (Rs)' : h)}</th>`).join('')}</tr></thead><tbody>
+        ${statementRows(d).map(r => { const [style, code, label] = r; return `<tr${style === 'total' ? ' class="total"' : ''}><td>${UI.esc(code)}</td><td>${style === 'head' ? `<strong>${UI.esc(label)}</strong>` : UI.esc(label)}</td>
+          ${figures(r).map(f => `<td class="r">${f}</td>`).join('')}</tr>`; }).join('')}</tbody></table>
+        ${n ? `<p class="muted">Figures in Rs. ${d.kind === 'TRIAL' ? 'In a project\'s column a credit is in brackets.' : ''}</p>` : ''}${d.notes.length ? `<p class="muted">${d.notes.map(UI.esc).join('<br>')}</p>` : ''}`,
+      signatures: ['Prepared by', 'Checked by', 'Approved by'], styles: UI.print.docStyles() + `@page{size:A4${n > 2 ? ' landscape' : ''}} body{font-size:${n > 9 ? 7 : n > 5 ? 8.5 : 11}px}${n > 5 ? ` table th,table td{padding:3px 4px} table th{font-size:${n > 9 ? 6.5 : 8}px}` : ''}` + ' tr{break-inside:avoid} tr.total td{font-weight:700}' }));
   };
   await load();
 }
@@ -22983,7 +22995,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'c44ce719de25';
+window.PMS_BUILD = 'c1ec03f78246';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
