@@ -21862,7 +21862,66 @@ const coaCsv = (name, rows) => {
   const q = v => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
   downloadCsv(name, rows.map(r => r.map(q).join(',')).join('\r\n'));
 };
-const coaPicked = id => { const el = document.getElementById(id); return el && el.value ? el.options[el.selectedIndex].text : ''; };
+/** The names of the projects chosen (ids, comma separated), for a print or a file. */
+const coaNames = (ids, projects) => String(ids || '').split(',').filter(Boolean).map(id => {
+  if (id === 'HEAD_OFFICE') return 'Head office';
+  const p = projects.find(x => x.ProjectID === id);
+  return p ? p.ProjectName : id;
+}).join(', ') || 'All projects';
+
+/**
+ * Chooses any number of projects (owner, 24 Dec 2026). `state.projectId` holds the ids, comma separated; none is all.
+ * The page reloads once, when the list closes, not at every tick.
+ */
+function coaProjectPicker(id, projects, state, reload) {
+  const host = document.getElementById(id);
+  const items = [{ id: 'HEAD_OFFICE', name: 'Head office' }].concat(projects.map(p => ({ id: p.ProjectID, name: p.ProjectName })));
+  const chosen = () => String(state.projectId || '').split(',').filter(Boolean);
+  const say = () => { const c = chosen(); return c.length > 1 ? `${c.length} projects` : coaNames(state.projectId, projects); };
+  host.style.position = 'relative';
+  host.innerHTML = `<button type="button" class="input" style="text-align:left;min-width:190px;cursor:pointer;display:flex;justify-content:space-between;gap:10px"
+    aria-haspopup="true" aria-expanded="false"><span></span><span class="muted" aria-hidden="true">▾</span></button>`;
+  const btn = host.firstElementChild;
+  const show = () => { btn.firstElementChild.textContent = say(); btn.title = coaNames(state.projectId, projects); };
+  let panel = null, before = '';
+  const outside = e => { if (!host.isConnected || !host.contains(e.target)) close(); };
+  const close = () => {
+    if (!panel) return;
+    panel.remove(); panel = null;
+    btn.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('mousedown', outside, true);
+    if (host.isConnected && state.projectId !== before) reload();
+  };
+  const open = () => {
+    before = state.projectId;
+    panel = document.createElement('div');
+    panel.style.cssText = 'position:absolute;top:calc(100% + 4px);left:0;z-index:60;width:320px;max-width:86vw;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:0 8px 24px rgba(0,0,0,.16);padding:10px';
+    panel.innerHTML = `<input class="input" type="search" placeholder="Search projects" aria-label="Search projects" style="width:100%">
+      <div style="max-height:280px;overflow:auto;margin:8px 0">${items.map(i => `<label class="checkbox" data-name="${UI.esc(i.name.toLowerCase())}" style="display:flex;padding:6px 2px">
+        <input type="checkbox" value="${UI.esc(i.id)}"> <span>${UI.esc(i.name)}</span></label>`).join('')}</div>
+      <div class="flex gap-8" style="justify-content:space-between"><button type="button" class="btn btn-sm" data-all>All projects</button><button type="button" class="btn btn-sm btn-primary" data-done>Done</button></div>`;
+    host.appendChild(panel);
+    btn.setAttribute('aria-expanded', 'true');
+    const boxes = [...panel.querySelectorAll('input[type=checkbox]')], c = chosen();
+    boxes.forEach(b => {
+      b.checked = c.includes(b.value);
+      b.onchange = () => { state.projectId = boxes.filter(x => x.checked).map(x => x.value).join(','); show(); };
+    });
+    const find = panel.querySelector('input[type=search]');
+    find.oninput = () => {
+      const w = find.value.toLowerCase().split(/\s+/).filter(Boolean);
+      panel.querySelectorAll('[data-name]').forEach(l => { l.style.display = w.every(x => l.dataset.name.includes(x)) ? 'flex' : 'none'; });
+    };
+    panel.querySelector('[data-all]').onclick = () => { state.projectId = ''; show(); close(); };
+    panel.querySelector('[data-done]').onclick = close;
+    panel.onkeydown = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); btn.focus(); } };
+    document.addEventListener('mousedown', outside, true);
+    find.focus();
+  };
+  btn.onclick = () => panel ? close() : open();
+  show();
+  return show;
+}
 const coaHiddenNote = d => d.hidden && d.hidden.length
   ? `<div class="banner banner-warn" style="margin-bottom:12px">Not included, as you do not have access to them: ${UI.esc(d.hidden.join(', '))}.</div>` : '';
 
@@ -21888,18 +21947,17 @@ const COA_OPEN = {
 ['Float expense', 'Cash issued to float', 'Cash returned from float', 'Float opening balance', 'Staff advance', 'Staff advance returned',
  'Float adjustment', 'Float transfer', 'Float payment later reversed'].forEach(k => { COA_OPEN[k] = e => navigate('cash-account', e.openId); });
 
-function coaFilters(projects, extra) {
+function coaFilters(extra) {
   return `<div class="filters">
     <div class="field"><label for="coaFrom">From</label><input class="input" type="date" id="coaFrom" value="${UI.esc(coaState.from)}"></div>
     <div class="field"><label for="coaTo">To</label><input class="input" type="date" id="coaTo" value="${UI.esc(coaState.to)}"></div>
-    <div class="field"><label for="coaProject">Project</label>
-      <select class="input" id="coaProject"><option value="">All projects</option><option value="HEAD_OFFICE">Head office</option>
-        ${projects.map(p => `<option value="${UI.esc(p.ProjectID)}">${UI.esc(p.ProjectName)}</option>`).join('')}</select></div>
+    <div class="field"><label>Projects</label><div id="coaProject"></div></div>
     ${extra || ''}
     <button class="btn" id="coaReset">Reset</button></div>`;
 }
-function wireCoaFilters(reload) {
-  [['coaFrom', 'from'], ['coaTo', 'to'], ['coaProject', 'projectId']].forEach(([id, key]) => {
+function wireCoaFilters(projects, reload) {
+  const showProjects = coaProjectPicker('coaProject', projects, coaState, reload);
+  [['coaFrom', 'from'], ['coaTo', 'to']].forEach(([id, key]) => {
     const el = document.getElementById(id);
     el.value = coaState[key];
     el.onchange = e => { coaState[key] = e.target.value; reload(); };
@@ -21908,7 +21966,8 @@ function wireCoaFilters(reload) {
     Object.assign(coaState, { from: '', to: '', projectId: '', search: '' });
     const find = document.getElementById('coaSearch');
     if (find) find.value = '';
-    ['coaFrom', 'coaTo', 'coaProject'].forEach(id => { document.getElementById(id).value = ''; });
+    ['coaFrom', 'coaTo'].forEach(id => { document.getElementById(id).value = ''; });
+    showProjects();
     reload();
   };
 }
@@ -21926,7 +21985,7 @@ async function pageChartOfAccounts(root) {
       (can('accounts.post') ? '<button class="btn" id="coaAdd">+ Add account</button> ' : '') +
       '<button class="btn" id="coaPrint">Print</button> <button class="btn" id="coaExport">Export CSV</button>') +
     `<div id="coaSummary" class="stat-grid" style="margin-bottom:16px"></div><div id="coaWarn"></div>
-     <div class="card"><div class="card-head">${coaFilters(projects,
+     <div class="card"><div class="card-head">${coaFilters(
        `<div class="field"><label for="coaSearch">Search</label><input class="input" type="search" id="coaSearch" placeholder="Account name or code" value="${UI.esc(coaState.search)}"></div>
         <div class="field"><label>&nbsp;</label><label class="checkbox"><input type="checkbox" id="coaEmpty"${coaState.showEmpty ? ' checked' : ''}> Show empty accounts</label></div>`)}</div>
        <div id="coaTable">${UI.loadingState()}</div></div>
@@ -22010,7 +22069,7 @@ async function pageChartOfAccounts(root) {
     draw();
   };
 
-  wireCoaFilters(load);
+  wireCoaFilters(projects, load);
   const add = document.getElementById('coaAdd');
   if (add) add.onclick = () => openChartAccount(null, load);
   document.getElementById('coaSearch').oninput = e => { coaState.search = e.target.value; draw(); };
@@ -22033,7 +22092,7 @@ async function pageChartOfAccounts(root) {
           <td class="r">${UI.fmt.number(r.credit)}</td><td class="r">${drCrText(r.balance)}</td></tr>`;
     }).join('');
     UI.print.send(UI.print.page({ title: 'Chart of accounts', meta: [coaPeriod(d)],
-      body: `<dl class="kv"><dt>Period</dt><dd>${UI.esc(coaPeriod(d))}</dd><dt>Project</dt><dd>${UI.esc(coaPicked('coaProject') || 'All projects')}</dd>${words().length ? `<dt>Search</dt><dd>${UI.esc(coaState.search.trim())}</dd>` : ''}</dl>
+      body: `<dl class="kv"><dt>Period</dt><dd>${UI.esc(coaPeriod(d))}</dd><dt>Project</dt><dd>${UI.esc(coaNames(coaState.projectId, projects))}</dd>${words().length ? `<dt>Search</dt><dd>${UI.esc(coaState.search.trim())}</dd>` : ''}</dl>
         <table><thead><tr><th>Code</th><th>Account</th><th class="r">Opening</th><th class="r">Debit</th><th class="r">Credit</th><th class="r">Balance</th></tr></thead>
         <tbody>${rows}</tbody><tfoot><tr class="total"><td colspan="3">${totalLabel()}</td><td class="r">${UI.fmt.number(total.debit)}</td>
           <td class="r">${UI.fmt.number(total.credit)}</td><td class="r">${drCrText(total.balance)}</td></tr></tfoot></table>
@@ -22053,7 +22112,7 @@ async function pageAccount(root, arg) {
   root.innerHTML = `<div id="accHead">${pageHead('Account', '')}</div><div id="accWarn"></div>
     <div id="accSummary" class="stat-grid" style="margin-bottom:16px"></div>
     <div id="accParties"></div>
-    <div class="card"><div class="card-head">${coaFilters(projects,
+    <div class="card"><div class="card-head">${coaFilters(
       `<div class="field"><label for="accSearch">Search</label><input class="input" id="accSearch" placeholder="Reference, name, cheque" value="${UI.esc(coaEntry.search)}"></div>`)}</div>
       <div id="accTable">${UI.loadingState()}</div><div id="accPager"></div></div>`;
   const opts = extra => Object.assign(coaOptions(), { partyId, search: coaEntry.search, page: coaEntry.page, pageSize: coaEntry.pageSize }, extra || {});
@@ -22141,7 +22200,7 @@ async function pageAccount(root, arg) {
     if (!x) return;
     const n = v => UI.fmt.number(v), t = x.totals;
     UI.print.send(UI.print.page({ title: `${x.account.code} ${x.account.name}`, meta: [coaPeriod(x)],
-      body: `<dl class="kv"><dt>Period</dt><dd>${UI.esc(coaPeriod(x))}</dd><dt>Project</dt><dd>${UI.esc(coaPicked('coaProject') || 'All projects')}</dd>
+      body: `<dl class="kv"><dt>Period</dt><dd>${UI.esc(coaPeriod(x))}</dd><dt>Project</dt><dd>${UI.esc(coaNames(coaState.projectId, projects))}</dd>
           ${x.partyName ? `<dt>Name</dt><dd>${UI.esc(x.partyName)}</dd>` : ''}${coaEntry.search ? `<dt>Search</dt><dd>${UI.esc(coaEntry.search)}</dd>` : ''}</dl>
         <table><thead><tr><th>Date</th><th>Entry</th><th>Particulars</th><th>Against</th><th>Project</th><th class="r">Debit</th><th class="r">Credit</th><th class="r">Balance</th></tr></thead>
         <tbody><tr><td></td><td></td><td colspan="5"><em>Opening balance</em></td><td class="r">${drCrText(t.opening)}</td></tr>
@@ -22154,7 +22213,7 @@ async function pageAccount(root, arg) {
       styles: UI.print.docStyles() + '@page{size:A4 landscape} body{font-size:10.5px} tfoot{display:table-row-group} tr{break-inside:avoid}' }));
   };
 
-  wireCoaFilters(() => { coaEntry.page = 1; load(); });
+  wireCoaFilters(projects, () => { coaEntry.page = 1; load(); });
   let wait;
   document.getElementById('accSearch').oninput = e => {
     clearTimeout(wait);
@@ -22455,8 +22514,7 @@ async function pageStatements(root) {
        <div class="field"><label for="stKind">Statement</label><select class="input" id="stKind">${Object.keys(ST_KINDS).map(k => `<option value="${k}">${ST_KINDS[k]}</option>`).join('')}</select></div>
        <div class="field" id="stFromBox"><label for="stFrom">From</label><input class="input" type="date" id="stFrom"></div>
        <div class="field"><label for="stTo" id="stToLabel">To</label><input class="input" type="date" id="stTo"></div>
-       <div class="field" id="stProjectBox"><label for="stProject">Project</label><select class="input" id="stProject"><option value="">All projects</option>
-         ${projects.map(p => `<option value="${UI.esc(p.ProjectID)}">${UI.esc(p.ProjectName)}</option>`).join('')}</select></div>
+       <div class="field" id="stProjectBox"><label>Projects</label><div id="stProject"></div></div>
      </div></div><div id="stNotes"></div><div id="stTable">${UI.loadingState()}</div></div>`;
   let d = null;
   const period = () => d.kind === 'PROFIT' ? `${d.from ? UI.fmt.date(d.from) : 'Start'} to ${UI.fmt.date(d.to || today())}` : 'As at ' + UI.fmt.date(d.to || today());
@@ -22500,21 +22558,22 @@ async function pageStatements(root) {
       };
     });
   };
-  [['stKind', 'kind'], ['stFrom', 'from'], ['stTo', 'to'], ['stProject', 'projectId']].forEach(([id, key]) => {
+  [['stKind', 'kind'], ['stFrom', 'from'], ['stTo', 'to']].forEach(([id, key]) => {
     const el = document.getElementById(id);
     el.value = stState[key];
     el.onchange = e => { stState[key] = e.target.value; load(); };
   });
+  coaProjectPicker('stProject', projects, stState, load);
   document.getElementById('stExport').onclick = () => {
     if (!d) return;
-    coaCsv(`${ST_KINDS[d.kind]}.csv`, [[ST_KINDS[d.kind], period()], ['Code', 'Account'].concat(d.kind === 'TRIAL' ? ['Debit', 'Credit'] : ['Amount'])]
+    coaCsv(`${ST_KINDS[d.kind]}.csv`, [[ST_KINDS[d.kind], period()], ...(d.kind === 'POSITION' ? [] : [['Projects', coaNames(d.projectId, projects)]]), ['Code', 'Account'].concat(d.kind === 'TRIAL' ? ['Debit', 'Credit'] : ['Amount'])]
       .concat(statementRows(d).map(r => [r[1], r[2], r[3]].concat(d.kind === 'TRIAL' ? [r[4]] : [])), d.notes.map(n => ['Note', n])));
   };
   document.getElementById('stPrint').onclick = () => {
     if (!d) return;
     const two = d.kind === 'TRIAL';
     UI.print.send(UI.print.page({ title: ST_KINDS[d.kind], meta: [period()],
-      body: `<dl class="kv"><dt>${d.kind === 'PROFIT' ? 'Period' : 'Date'}</dt><dd>${UI.esc(period())}</dd>${d.kind === 'POSITION' ? '' : `<dt>Project</dt><dd>${UI.esc(coaPicked('stProject') || 'All projects')}</dd>`}</dl>
+      body: `<dl class="kv"><dt>${d.kind === 'PROFIT' ? 'Period' : 'Date'}</dt><dd>${UI.esc(period())}</dd>${d.kind === 'POSITION' ? '' : `<dt>Project</dt><dd>${UI.esc(coaNames(d.projectId, projects))}</dd>`}</dl>
         <table><thead><tr><th>Code</th><th>Account</th><th class="r">${two ? 'Debit' : 'Amount (Rs)'}</th>${two ? '<th class="r">Credit</th>' : ''}</tr></thead><tbody>
         ${statementRows(d).map(([style, code, label, a, b]) => `<tr${style === 'total' ? ' class="total"' : ''}><td>${UI.esc(code)}</td><td>${style === 'head' ? `<strong>${UI.esc(label)}</strong>` : UI.esc(label)}</td>
           <td class="r">${show(a)}</td>${two ? `<td class="r">${show(b)}</td>` : ''}</tr>`).join('')}</tbody></table>
@@ -22924,7 +22983,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'bb9634db25dd';
+window.PMS_BUILD = 'c44ce719de25';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
