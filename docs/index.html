@@ -22806,6 +22806,8 @@ PAGES['notifications'] = pageNotifications;
     'salary-sheet': 'salaries',
     // CDR & Guarantees (11 Nov 2026): its menu group appears only for people with access.
     'bgm-instrument': 'bgm-register',
+    // One account's entries (24 Dec 2026).
+    account: 'accounts',
     report: 'reports',
     profile: null
   };
@@ -22904,7 +22906,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'd6a5a45a5b20';
+window.PMS_BUILD = '90a32dcf53db';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
