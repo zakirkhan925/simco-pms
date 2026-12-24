@@ -21851,7 +21851,7 @@ PAGES['data'] = pageImportExport;
    the trial balance, profit and loss and balance sheet.
    ============================================================= */
 
-const coaState = { from: '', to: '', projectId: '', showEmpty: false };
+const coaState = { from: '', to: '', projectId: '', showEmpty: false, search: '' };
 const coaEntry = { page: 1, pageSize: 100, search: '' };
 
 const drCr = v => Math.abs(v) < 0.005 ? '—' : `${UI.fmt.number(Math.abs(v))} <span class="muted">${v > 0 ? 'Dr' : 'Cr'}</span>`;
@@ -21905,7 +21905,9 @@ function wireCoaFilters(reload) {
     el.onchange = e => { coaState[key] = e.target.value; reload(); };
   });
   document.getElementById('coaReset').onclick = () => {
-    Object.assign(coaState, { from: '', to: '', projectId: '' });
+    Object.assign(coaState, { from: '', to: '', projectId: '', search: '' });
+    const find = document.getElementById('coaSearch');
+    if (find) find.value = '';
     ['coaFrom', 'coaTo', 'coaProject'].forEach(id => { document.getElementById(id).value = ''; });
     reload();
   };
@@ -21925,20 +21927,33 @@ async function pageChartOfAccounts(root) {
       '<button class="btn" id="coaPrint">Print</button> <button class="btn" id="coaExport">Export CSV</button>') +
     `<div id="coaSummary" class="stat-grid" style="margin-bottom:16px"></div><div id="coaWarn"></div>
      <div class="card"><div class="card-head">${coaFilters(projects,
-       `<div class="field"><label>&nbsp;</label><label class="checkbox"><input type="checkbox" id="coaEmpty"${coaState.showEmpty ? ' checked' : ''}> Show empty accounts</label></div>`)}</div>
+       `<div class="field"><label for="coaSearch">Search</label><input class="input" type="search" id="coaSearch" placeholder="Account name or code" value="${UI.esc(coaState.search)}"></div>
+        <div class="field"><label>&nbsp;</label><label class="checkbox"><input type="checkbox" id="coaEmpty"${coaState.showEmpty ? ' checked' : ''}> Show empty accounts</label></div>`)}</div>
        <div id="coaTable">${UI.loadingState()}</div></div>
      <div id="coaNotes" class="muted mt-16" style="font-size:12.5px"></div>`;
   let d = null;
-  const shown = () => d.rows.filter(r => coaState.showEmpty || r.entries || Math.abs(r.balance) > 0.004 || Math.abs(r.opening) > 0.004);
+  // Every word typed must be in the code, name or heading; a search also finds accounts with nothing in them.
+  const words = () => coaState.search.toLowerCase().split(/\s+/).filter(Boolean);
+  const shown = () => {
+    const w = words();
+    if (w.length) return d.rows.filter(r => { const t = [r.code, r.name, r.group, r.section].join(' ').toLowerCase(); return w.every(x => t.includes(x)); });
+    return d.rows.filter(r => coaState.showEmpty || r.entries || Math.abs(r.balance) > 0.004 || Math.abs(r.opening) > 0.004);
+  };
+  // While searching, a total is of the accounts found: the whole chart's would not add up to what is on the screen.
+  const sumOf = rows => ['opening', 'debit', 'credit', 'balance'].reduce((o, k) => { o[k] = Math.round(rows.reduce((t, r) => t + r[k], 0) * 100) / 100; return o; }, {});
+  const sectionOf = name => words().length ? Object.assign({ section: name }, sumOf(shown().filter(r => r.section === name))) : d.sections.find(x => x.section === name);
+  const totalOf = () => words().length ? sumOf(shown()) : d.totals;
+  const totalLabel = () => words().length ? 'Total of accounts found' : 'Total';
 
   const draw = () => {
     const host = document.getElementById('coaTable');
     if (!host || !d) return;
+    const total = totalOf();
     let body = '', section = '', group = '';
     shown().forEach(r => {
       if (r.section !== section) {
         section = r.section; group = '';
-        const s = d.sections.find(x => x.section === section);
+        const s = sectionOf(section);
         body += `<tr style="background:var(--surface-2,#f1f4f8)"><td colspan="2"><strong>${UI.esc(section)}</strong></td>
           <td class="right"><strong>${drCr(s.opening)}</strong></td><td class="right"><strong>${UI.fmt.number(s.debit)}</strong></td>
           <td class="right"><strong>${UI.fmt.number(s.credit)}</strong></td><td class="right"><strong>${drCr(s.balance)}</strong></td></tr>`;
@@ -21958,8 +21973,9 @@ async function pageChartOfAccounts(root) {
     host.innerHTML = body ? `<div class="table-wrap"><table class="data"><thead><tr><th style="width:110px">Code</th><th>Account</th>
         <th class="num">Opening</th><th class="num">Debit</th><th class="num">Credit</th><th class="num">Balance</th></tr></thead>
       <tbody>${body}</tbody>
-      <tfoot><tr><td></td><td><strong>Total</strong></td><td></td><td class="right"><strong>${UI.fmt.number(d.totals.debit)}</strong></td>
-        <td class="right"><strong>${UI.fmt.number(d.totals.credit)}</strong></td><td class="right"><strong>${drCr(d.totals.balance)}</strong></td></tr></tfoot></table></div>`
+      <tfoot><tr><td></td><td><strong>${totalLabel()}</strong></td><td></td><td class="right"><strong>${UI.fmt.number(total.debit)}</strong></td>
+        <td class="right"><strong>${UI.fmt.number(total.credit)}</strong></td><td class="right"><strong>${drCr(total.balance)}</strong></td></tr></tfoot></table></div>`
+      : words().length ? UI.emptyState('No account found', 'No account name or code matches the search.')
       : UI.emptyState('No entries', 'Nothing was recorded in these dates.');
     host.querySelectorAll('[data-acc]').forEach(tr => {
       const go = e => { e.preventDefault(); Object.assign(coaEntry, { page: 1, search: '' }); navigate('account', { id: tr.dataset.acc }); };
@@ -21997,6 +22013,7 @@ async function pageChartOfAccounts(root) {
   wireCoaFilters(load);
   const add = document.getElementById('coaAdd');
   if (add) add.onclick = () => openChartAccount(null, load);
+  document.getElementById('coaSearch').oninput = e => { coaState.search = e.target.value; draw(); };
   document.getElementById('coaEmpty').onchange = e => { coaState.showEmpty = e.target.checked; draw(); };
   document.getElementById('coaExport').onclick = () => {
     if (!d) return;
@@ -22005,9 +22022,10 @@ async function pageChartOfAccounts(root) {
   };
   document.getElementById('coaPrint').onclick = () => {
     if (!d) return;
+    const total = totalOf();
     let section = '';
     const rows = shown().map(r => {
-      const s = r.section !== section ? d.sections.find(x => x.section === r.section) : null;
+      const s = r.section !== section ? sectionOf(r.section) : null;
       section = r.section;
       return (s ? `<tr class="total"><td colspan="2">${UI.esc(s.section)}</td><td class="r">${drCrText(s.opening)}</td><td class="r">${UI.fmt.number(s.debit)}</td>
           <td class="r">${UI.fmt.number(s.credit)}</td><td class="r">${drCrText(s.balance)}</td></tr>` : '') +
@@ -22015,10 +22033,10 @@ async function pageChartOfAccounts(root) {
           <td class="r">${UI.fmt.number(r.credit)}</td><td class="r">${drCrText(r.balance)}</td></tr>`;
     }).join('');
     UI.print.send(UI.print.page({ title: 'Chart of accounts', meta: [coaPeriod(d)],
-      body: `<dl class="kv"><dt>Period</dt><dd>${UI.esc(coaPeriod(d))}</dd><dt>Project</dt><dd>${UI.esc(coaPicked('coaProject') || 'All projects')}</dd></dl>
+      body: `<dl class="kv"><dt>Period</dt><dd>${UI.esc(coaPeriod(d))}</dd><dt>Project</dt><dd>${UI.esc(coaPicked('coaProject') || 'All projects')}</dd>${words().length ? `<dt>Search</dt><dd>${UI.esc(coaState.search.trim())}</dd>` : ''}</dl>
         <table><thead><tr><th>Code</th><th>Account</th><th class="r">Opening</th><th class="r">Debit</th><th class="r">Credit</th><th class="r">Balance</th></tr></thead>
-        <tbody>${rows}</tbody><tfoot><tr class="total"><td colspan="3">Total</td><td class="r">${UI.fmt.number(d.totals.debit)}</td>
-          <td class="r">${UI.fmt.number(d.totals.credit)}</td><td class="r">${drCrText(d.totals.balance)}</td></tr></tfoot></table>
+        <tbody>${rows}</tbody><tfoot><tr class="total"><td colspan="3">${totalLabel()}</td><td class="r">${UI.fmt.number(total.debit)}</td>
+          <td class="r">${UI.fmt.number(total.credit)}</td><td class="r">${drCrText(total.balance)}</td></tr></tfoot></table>
         <p class="muted">${d.notes.concat(d.hidden.length ? ['Not included: ' + d.hidden.join(', ') + '.'] : []).map(UI.esc).join('<br>')}</p>`,
       signatures: ['Prepared by', 'Checked by', 'Approved by'],
       styles: UI.print.docStyles() + '@page{size:A4} body{font-size:11px} tfoot{display:table-row-group} tr{break-inside:avoid}' }));
@@ -22906,7 +22924,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '90a32dcf53db';
+window.PMS_BUILD = 'bb9634db25dd';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
