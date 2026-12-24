@@ -1927,6 +1927,10 @@ const NAV = [
     { id: 'documents',      label: 'Documents',      icon: '❑', phase: 11, perm: 'project.view' },
     { id: 'reports',        label: 'Reports',        icon: '◳', phase: 10, perm: 'report.view' }
   ]},
+  // The accounts, as accounting software shows them (owner, 24 Dec 2026).
+  { group: 'Financial', items: [
+    { id: 'accounts', label: 'Chart of Accounts', icon: '☰', phase: 9, perm: 'accounts.view' }
+  ]},
   // Labour and salaries, each its own module (owner's request, 9 Nov 2026).
   { group: 'Workforce & Payroll', items: [
     { id: 'labour',   label: 'Labour Wages',  icon: '☷', phase: 14, perm: 'labour.view' },
@@ -2391,6 +2395,7 @@ async function doLogout() {
 const ROUTE_PARENTS = {
   project: 'projects',
   vendor: 'vendors',
+  account: 'accounts',
   'labour-sheet': 'labour',
   'salary-sheet': 'salaries'
 };
@@ -2429,7 +2434,7 @@ const ROUTE_SOURCE = {
   'material-issues': 'Stock.html', 'transfers': 'Stock.html', 'stock-reports': 'Insights.html',
   'rar': 'Billing.html', 'expenses': 'Costs.html', 'subcontractors': 'Costs.html',
   'cash': 'Treasury.html', 'labour': 'Payroll.html', 'salaries': 'Payroll.html', 'documents': 'Data.html', 'reports': 'Insights.html',
-  'management': 'Insights.html', 'notifications': 'Alerts.html',
+  'accounts': 'Accounts.html', 'management': 'Insights.html', 'notifications': 'Alerts.html',
   'import-export': 'Data.html'
 };
 
@@ -21835,6 +21840,324 @@ PAGES['data'] = pageImportExport;
 
   <script>
 /* =============================================================
+   Accounts.html — the chart of accounts (owner, 24 Dec 2026):
+   every account with its balance; click one for its entries;
+   click an entry for its double entry and the record behind it.
+   View only: every figure is read from the records themselves.
+   ============================================================= */
+
+const coaState = { from: '', to: '', projectId: '', showEmpty: false };
+const coaEntry = { page: 1, pageSize: 100, search: '' };
+
+const drCr = v => Math.abs(v) < 0.005 ? '—' : `${UI.fmt.number(Math.abs(v))} <span class="muted">${v > 0 ? 'Dr' : 'Cr'}</span>`;
+const drCrText = v => Math.abs(v) < 0.005 ? '0' : UI.fmt.number(Math.abs(v)) + (v > 0 ? '\u00a0Dr' : '\u00a0Cr');
+const coaPeriod = d => d.from || d.to
+  ? `${d.from ? UI.fmt.date(d.from) : 'Start'} to ${d.to ? UI.fmt.date(d.to) : 'date'}` : 'All dates';
+const coaCsv = (name, rows) => {
+  const q = v => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
+  downloadCsv(name, rows.map(r => r.map(q).join(',')).join('\r\n'));
+};
+const coaPicked = id => { const el = document.getElementById(id); return el && el.value ? el.options[el.selectedIndex].text : ''; };
+const coaHiddenNote = d => d.hidden && d.hidden.length
+  ? `<div class="banner banner-warn" style="margin-bottom:12px">Not included, as you do not have access to them: ${UI.esc(d.hidden.join(', '))}.</div>` : '';
+
+/** The record behind an entry, where this app has a screen for it. */
+const COA_OPEN = {
+  'Supplier invoice': e => openSupplierInvoice(e.openId),
+  'Debit note': e => openDebitNote(e.openId, () => {}),
+  'Subcontractor bill': e => navigate('subbill', e.openId),
+  'Advance per agreement': e => navigate('agreement', e.openId),
+  'Goods receipt': e => openGoodsReceipt(e.openId),
+  'Goods returned': e => openVendorReturn(e.openId),
+  'Material issue': e => openMaterialIssue(e.openId),
+  'Salary sheet': e => navigate('salary-sheet', e.openId), 'Salary payment': e => navigate('salary-sheet', e.openId),
+  'Labour sheet': e => navigate('labour-sheet', e.openId), 'Wages payment': e => navigate('labour-sheet', e.openId),
+  'Expense': e => navigate('expense', e.openId),
+  'FBR deposit': () => navigate('tax-withheld'),
+  'Client bill': e => navigate('rar-bill', e.openId), 'Client payment': e => navigate('rar-bill', e.openId),
+  'Guarantee payment': e => navigate('bgm-instrument', e.openId)
+};
+['Float expense', 'Cash issued to float', 'Cash returned from float', 'Float opening balance', 'Staff advance', 'Staff advance returned',
+ 'Float adjustment', 'Float transfer', 'Float payment later reversed'].forEach(k => { COA_OPEN[k] = e => navigate('cash-account', e.openId); });
+
+function coaFilters(projects, extra) {
+  return `<div class="filters">
+    <div class="field"><label for="coaFrom">From</label><input class="input" type="date" id="coaFrom" value="${UI.esc(coaState.from)}"></div>
+    <div class="field"><label for="coaTo">To</label><input class="input" type="date" id="coaTo" value="${UI.esc(coaState.to)}"></div>
+    <div class="field"><label for="coaProject">Project</label>
+      <select class="input" id="coaProject"><option value="">All projects</option><option value="HEAD_OFFICE">Head office</option>
+        ${projects.map(p => `<option value="${UI.esc(p.ProjectID)}">${UI.esc(p.ProjectName)}</option>`).join('')}</select></div>
+    ${extra || ''}
+    <button class="btn" id="coaReset">Reset</button></div>`;
+}
+function wireCoaFilters(reload) {
+  [['coaFrom', 'from'], ['coaTo', 'to'], ['coaProject', 'projectId']].forEach(([id, key]) => {
+    const el = document.getElementById(id);
+    el.value = coaState[key];
+    el.onchange = e => { coaState[key] = e.target.value; reload(); };
+  });
+  document.getElementById('coaReset').onclick = () => {
+    Object.assign(coaState, { from: '', to: '', projectId: '' });
+    ['coaFrom', 'coaTo', 'coaProject'].forEach(id => { document.getElementById(id).value = ''; });
+    reload();
+  };
+}
+const coaOptions = () => ({ from: coaState.from, to: coaState.to, projectId: coaState.projectId });
+async function coaProjects() {
+  try { return (await api('listProjects', { pageSize: 300 })).data.rows; } catch (e) { return []; }
+}
+
+/* ------------------------------------------------- THE CHART */
+
+async function pageChartOfAccounts(root) {
+  const projects = await coaProjects();
+  root.innerHTML =
+    pageHead('Chart of Accounts', 'Every account and its balance, read from the records in PMS. Click an account for its entries.',
+      '<button class="btn" id="coaPrint">Print</button> <button class="btn" id="coaExport">Export CSV</button>') +
+    `<div id="coaSummary" class="stat-grid" style="margin-bottom:16px"></div><div id="coaWarn"></div>
+     <div class="card"><div class="card-head">${coaFilters(projects,
+       `<div class="field"><label>&nbsp;</label><label class="checkbox"><input type="checkbox" id="coaEmpty"${coaState.showEmpty ? ' checked' : ''}> Show empty accounts</label></div>`)}</div>
+       <div id="coaTable">${UI.loadingState()}</div></div>
+     <div id="coaNotes" class="muted mt-16" style="font-size:12.5px"></div>`;
+  let d = null;
+  const shown = () => d.rows.filter(r => coaState.showEmpty || r.entries || Math.abs(r.balance) > 0.004 || Math.abs(r.opening) > 0.004);
+
+  const draw = () => {
+    const host = document.getElementById('coaTable');
+    if (!host || !d) return;
+    let body = '', section = '', group = '';
+    shown().forEach(r => {
+      if (r.section !== section) {
+        section = r.section; group = '';
+        const s = d.sections.find(x => x.section === section);
+        body += `<tr style="background:var(--surface-2,#f1f4f8)"><td colspan="2"><strong>${UI.esc(section)}</strong></td>
+          <td class="right"><strong>${drCr(s.opening)}</strong></td><td class="right"><strong>${UI.fmt.number(s.debit)}</strong></td>
+          <td class="right"><strong>${UI.fmt.number(s.credit)}</strong></td><td class="right"><strong>${drCr(s.balance)}</strong></td></tr>`;
+      }
+      if (r.group !== group) {
+        group = r.group;
+        if (group !== section) body += `<tr><td colspan="6" class="muted" style="font-size:12px;padding-top:12px">${UI.esc(group)}</td></tr>`;
+      }
+      body += `<tr data-acc="${UI.esc(r.id)}" tabindex="0" style="cursor:pointer" title="See the entries">
+        <td class="mono" data-label="Code">${UI.esc(r.code)}</td>
+        <td data-label="Account"><a href="#" class="link" tabindex="-1">${UI.esc(r.name)}</a>${r.note ? `<br><span class="muted" style="font-size:12px">${UI.esc(r.note)}</span>` : ''}</td>
+        <td class="right" data-label="Opening">${drCr(r.opening)}</td>
+        <td class="right" data-label="Debit">${r.debit ? UI.fmt.number(r.debit) : '—'}</td>
+        <td class="right" data-label="Credit">${r.credit ? UI.fmt.number(r.credit) : '—'}</td>
+        <td class="right" data-label="Balance"><strong>${drCr(r.balance)}</strong></td></tr>`;
+    });
+    host.innerHTML = body ? `<div class="table-wrap"><table class="data"><thead><tr><th style="width:110px">Code</th><th>Account</th>
+        <th class="num">Opening</th><th class="num">Debit</th><th class="num">Credit</th><th class="num">Balance</th></tr></thead>
+      <tbody>${body}</tbody>
+      <tfoot><tr><td></td><td><strong>Total</strong></td><td></td><td class="right"><strong>${UI.fmt.number(d.totals.debit)}</strong></td>
+        <td class="right"><strong>${UI.fmt.number(d.totals.credit)}</strong></td><td class="right"><strong>${drCr(d.totals.balance)}</strong></td></tr></tfoot></table></div>`
+      : UI.emptyState('No entries', 'Nothing was recorded in these dates.');
+    host.querySelectorAll('[data-acc]').forEach(tr => {
+      const go = e => { e.preventDefault(); Object.assign(coaEntry, { page: 1, search: '' }); navigate('account', { id: tr.dataset.acc }); };
+      tr.onclick = go;
+      tr.onkeydown = e => { if (e.key === 'Enter') go(e); };
+    });
+  };
+
+  const load = async () => {
+    const host = document.getElementById('coaTable');
+    if (!host) return;
+    host.innerHTML = UI.loadingState();
+    try { d = (await api('getChartOfAccounts', coaOptions())).data; }
+    catch (e) {
+      host.innerHTML = UI.errorState(e.message, 'coaRetry');
+      const b = document.getElementById('coaRetry');
+      if (b) b.onclick = load;
+      return;
+    }
+    if (!host.isConnected) return;
+    const bal = id => { const r = d.rows.find(x => x.id === id); return r ? r.balance : 0; };
+    const cost = d.sections.find(s => s.section === 'Costs');
+    document.getElementById('coaSummary').innerHTML =
+      statTile('Vendor payable', cash(-bal('2100')), 'advances to vendors ' + cash(bal('1310'))) +
+      statTile('Subcontractor payable', cash(-bal('2200')), 'advances not recovered ' + cash(bal('1320'))) +
+      statTile('Retention held', cash(-bal('2300')), 'of subcontractors') +
+      statTile('Costs', cash(cost.balance), d.from || d.to ? coaPeriod({ from: '', to: d.to }) : 'to date');
+    document.getElementById('coaWarn').innerHTML = coaHiddenNote(d) + (d.warnings || []).map(w =>
+      `<div class="alert alert-danger" style="margin-bottom:12px">Does not match: ${UI.esc(w)}</div>`).join('');
+    document.getElementById('coaNotes').innerHTML = 'Dr = debit balance (what we have, are owed, or have spent). Cr = credit balance (what we owe or earned).<br>' +
+      d.notes.map(UI.esc).join('<br>');
+    draw();
+  };
+
+  wireCoaFilters(load);
+  document.getElementById('coaEmpty').onchange = e => { coaState.showEmpty = e.target.checked; draw(); };
+  document.getElementById('coaExport').onclick = () => {
+    if (!d) return;
+    coaCsv('Chart of accounts.csv', [['Section', 'Group', 'Code', 'Account', 'Opening (Dr less Cr)', 'Debit', 'Credit', 'Balance (Dr less Cr)']]
+      .concat(shown().map(r => [r.section, r.group, r.code, r.name, r.opening, r.debit, r.credit, r.balance])));
+  };
+  document.getElementById('coaPrint').onclick = () => {
+    if (!d) return;
+    let section = '';
+    const rows = shown().map(r => {
+      const s = r.section !== section ? d.sections.find(x => x.section === r.section) : null;
+      section = r.section;
+      return (s ? `<tr class="total"><td colspan="2">${UI.esc(s.section)}</td><td class="r">${drCrText(s.opening)}</td><td class="r">${UI.fmt.number(s.debit)}</td>
+          <td class="r">${UI.fmt.number(s.credit)}</td><td class="r">${drCrText(s.balance)}</td></tr>` : '') +
+        `<tr><td>${UI.esc(r.code)}</td><td>${UI.esc(r.name)}</td><td class="r">${drCrText(r.opening)}</td><td class="r">${UI.fmt.number(r.debit)}</td>
+          <td class="r">${UI.fmt.number(r.credit)}</td><td class="r">${drCrText(r.balance)}</td></tr>`;
+    }).join('');
+    UI.print.send(UI.print.page({ title: 'Chart of accounts', meta: [coaPeriod(d)],
+      body: `<dl class="kv"><dt>Period</dt><dd>${UI.esc(coaPeriod(d))}</dd><dt>Project</dt><dd>${UI.esc(coaPicked('coaProject') || 'All projects')}</dd></dl>
+        <table><thead><tr><th>Code</th><th>Account</th><th class="r">Opening</th><th class="r">Debit</th><th class="r">Credit</th><th class="r">Balance</th></tr></thead>
+        <tbody>${rows}</tbody><tfoot><tr class="total"><td colspan="3">Total</td><td class="r">${UI.fmt.number(d.totals.debit)}</td>
+          <td class="r">${UI.fmt.number(d.totals.credit)}</td><td class="r">${drCrText(d.totals.balance)}</td></tr></tfoot></table>
+        <p class="muted">${d.notes.concat(d.hidden.length ? ['Not included: ' + d.hidden.join(', ') + '.'] : []).map(UI.esc).join('<br>')}</p>`,
+      signatures: ['Prepared by', 'Checked by', 'Approved by'],
+      styles: UI.print.docStyles() + '@page{size:A4} body{font-size:11px} tfoot{display:table-row-group} tr{break-inside:avoid}' }));
+  };
+  await load();
+}
+
+/* ------------------------------------------------- ONE ACCOUNT */
+
+async function pageAccount(root, arg) {
+  const id = arg && arg.id ? arg.id : String(arg || '');
+  const partyId = arg && arg.partyId ? arg.partyId : '';
+  const projects = await coaProjects();
+  root.innerHTML = `<div id="accHead">${pageHead('Account', '')}</div><div id="accWarn"></div>
+    <div id="accSummary" class="stat-grid" style="margin-bottom:16px"></div>
+    <div id="accParties"></div>
+    <div class="card"><div class="card-head">${coaFilters(projects,
+      `<div class="field"><label for="accSearch">Search</label><input class="input" id="accSearch" placeholder="Reference, name, cheque" value="${UI.esc(coaEntry.search)}"></div>`)}</div>
+      <div id="accTable">${UI.loadingState()}</div><div id="accPager"></div></div>`;
+  const opts = extra => Object.assign(coaOptions(), { partyId, search: coaEntry.search, page: coaEntry.page, pageSize: coaEntry.pageSize }, extra || {});
+  let d = null;
+
+  const load = async () => {
+    const host = document.getElementById('accTable');
+    if (!host) return;
+    host.innerHTML = UI.loadingState();
+    try { d = (await api('getAccountEntries', id, opts())).data; }
+    catch (e) {
+      host.innerHTML = UI.errorState(e.message, 'accRetry');
+      const b = document.getElementById('accRetry');
+      if (b) b.onclick = load;
+      return;
+    }
+    if (!host.isConnected) return;
+    const a = d.account, t = d.totals;
+    App.crumbsDrawn = false;   // the trail is drawn again with the account's own name
+    document.getElementById('accHead').innerHTML = pageHead(`${a.code} ${a.name}` + (d.partyName ? ' — ' + d.partyName : ''),
+      [a.section, a.note].filter(Boolean).join(' · '),
+      `<button class="btn" id="accBack">${partyId ? 'Whole account' : 'Chart of accounts'}</button>
+       <button class="btn" id="accPrint">Print</button> <button class="btn" id="accExport">Export CSV</button>`);
+    document.getElementById('accBack').onclick = () => partyId ? navigate('account', { id }) : navigate('accounts');
+    document.getElementById('accPrint').onclick = printAll;
+    document.getElementById('accExport').onclick = exportAll;
+    document.getElementById('accWarn').innerHTML = coaHiddenNote(d);
+    document.getElementById('accSummary').innerHTML = statTile('Opening', drCrText(t.opening), d.from ? 'before ' + UI.fmt.date(d.from) : 'no start date') +
+      statTile('Debit', UI.fmt.number(t.debit), '') + statTile('Credit', UI.fmt.number(t.credit), '') +
+      statTile('Balance', drCrText(t.balance), t.entries + ' entries');
+
+    const ph = document.getElementById('accParties');
+    if (d.parties && !partyId) {
+      ph.innerHTML = `<div class="card" style="margin-bottom:16px"><div class="card-head"><div class="card-title">By name (${d.parties.length})</div></div>
+        <div id="accPartyTable" style="max-height:420px;overflow:auto"></div></div>`;
+      UI.table(document.getElementById('accPartyTable'), {
+        rows: d.parties, empty: UI.emptyState('Nobody', 'No entries in these dates.'),
+        columns: [
+          { key: 'party', label: 'Name', render: r => `<a href="#" class="link" data-party="${UI.esc(r.partyId)}">${UI.esc(r.party)}</a>` },
+          { key: 'opening', label: 'Opening', align: 'right', render: r => drCr(r.opening) },
+          { key: 'debit', label: 'Debit', align: 'right', render: r => r.debit ? UI.fmt.number(r.debit) : '—' },
+          { key: 'credit', label: 'Credit', align: 'right', render: r => r.credit ? UI.fmt.number(r.credit) : '—' },
+          { key: 'balance', label: 'Balance', align: 'right', render: r => `<strong>${drCr(r.balance)}</strong>` }]
+      });
+      ph.querySelectorAll('[data-party]').forEach(x => {
+        x.onclick = e => { e.preventDefault(); Object.assign(coaEntry, { page: 1, search: '' }); navigate('account', { id, partyId: x.dataset.party }); };
+      });
+    } else ph.innerHTML = '';
+
+    UI.table(host, {
+      rows: d.rows, empty: UI.emptyState('No entries', 'Nothing matches these dates or this search.'),
+      columns: [
+        { key: 'date', label: 'Date', render: r => UI.esc(UI.fmt.date(r.date)) },
+        { key: 'ref', label: 'Entry', render: r => `<a href="#" class="link mono" data-entry="${d.rows.indexOf(r)}">${UI.esc(r.ref)}</a>
+            <br><span class="muted">${UI.esc(r.kind)}</span>` },
+        { key: 'description', label: 'Particulars', render: r => (r.party ? `<strong>${UI.esc(r.party)}</strong><br>` : '') + UI.esc(r.description) +
+            `<br><span class="muted">Against: ${UI.esc(r.against)}</span>` },
+        { key: 'project', label: 'Project', render: r => UI.esc(r.project || '—') },
+        { key: 'debit', label: 'Debit', align: 'right', render: r => r.debit ? UI.fmt.number(r.debit) : '—' },
+        { key: 'credit', label: 'Credit', align: 'right', render: r => r.credit ? UI.fmt.number(r.credit) : '—' },
+        { key: 'balance', label: 'Balance', align: 'right', render: r => `<strong>${drCr(r.balance)}</strong>` }]
+    });
+    host.querySelectorAll('[data-entry]').forEach(x => {
+      x.onclick = e => { e.preventDefault(); openAccountEntry(d.rows[Number(x.dataset.entry)]); };
+    });
+    UI.pager(document.getElementById('accPager'), {
+      page: d.page, totalPages: d.totalPages, total: d.total, pageSize: d.pageSize,
+      onPage: p => { coaEntry.page = p; load(); }
+    });
+  };
+  const everything = async () => {
+    try { return (await api('getAccountEntries', id, opts({ page: 1, pageSize: 100000 }))).data; }
+    catch (e) { UI.error('Could not read the account', e.message); return null; }
+  };
+  const exportAll = async () => {
+    const x = await everything();
+    if (x) coaCsv(`Account ${x.account.code} ${x.account.name}.csv`, [['Date', 'Entry', 'Type', 'Name', 'Particulars', 'Against', 'Project', 'Debit', 'Credit', 'Balance (Dr less Cr)'],
+      ['', '', '', '', 'Opening balance', '', '', '', '', x.totals.opening]]
+      .concat(x.rows.map(r => [r.date, r.ref, r.kind, r.party, r.description, r.against, r.project, r.debit, r.credit, r.balance])));
+  };
+  const printAll = async () => {
+    const x = await everything();
+    if (!x) return;
+    const n = v => UI.fmt.number(v), t = x.totals;
+    UI.print.send(UI.print.page({ title: `${x.account.code} ${x.account.name}`, meta: [coaPeriod(x)],
+      body: `<dl class="kv"><dt>Period</dt><dd>${UI.esc(coaPeriod(x))}</dd><dt>Project</dt><dd>${UI.esc(coaPicked('coaProject') || 'All projects')}</dd>
+          ${x.partyName ? `<dt>Name</dt><dd>${UI.esc(x.partyName)}</dd>` : ''}${coaEntry.search ? `<dt>Search</dt><dd>${UI.esc(coaEntry.search)}</dd>` : ''}</dl>
+        <table><thead><tr><th>Date</th><th>Entry</th><th>Particulars</th><th>Against</th><th>Project</th><th class="r">Debit</th><th class="r">Credit</th><th class="r">Balance</th></tr></thead>
+        <tbody><tr><td></td><td></td><td colspan="5"><em>Opening balance</em></td><td class="r">${drCrText(t.opening)}</td></tr>
+          ${x.rows.map(r => `<tr><td style="white-space:nowrap">${UI.esc(UI.fmt.date(r.date))}</td><td>${UI.esc(r.ref)}<br><small>${UI.esc(r.kind)}</small></td>
+            <td>${r.party ? '<strong>' + UI.esc(r.party) + '</strong><br>' : ''}${UI.esc(r.description)}</td><td>${UI.esc(r.against)}</td><td>${UI.esc(r.project)}</td>
+            <td class="r">${r.debit ? n(r.debit) : ''}</td><td class="r">${r.credit ? n(r.credit) : ''}</td><td class="r">${drCrText(r.balance)}</td></tr>`).join('')}</tbody>
+        <tfoot><tr class="total"><td colspan="5">${coaEntry.search ? 'Whole account' : 'Total'}</td><td class="r">${n(t.debit)}</td><td class="r">${n(t.credit)}</td>
+          <td class="r">${drCrText(t.balance)}</td></tr></tfoot></table>`,
+      signatures: ['Prepared by', 'Checked by', 'Approved by'],
+      styles: UI.print.docStyles() + '@page{size:A4 landscape} body{font-size:10.5px} tfoot{display:table-row-group} tr{break-inside:avoid}' }));
+  };
+
+  wireCoaFilters(() => { coaEntry.page = 1; load(); });
+  let wait;
+  document.getElementById('accSearch').oninput = e => {
+    clearTimeout(wait);
+    wait = setTimeout(() => { coaEntry.search = e.target.value; coaEntry.page = 1; load(); }, 300);
+  };
+  await load();
+}
+
+/** One entry in full: both sides, and the record it came from. */
+function openAccountEntry(e) {
+  const body = UI.el('div');
+  const total = e.lines.reduce((s, l) => s + l.debit, 0);
+  body.innerHTML = `<p style="margin:0 0 4px"><strong>${UI.esc(e.kind)}</strong> · ${UI.esc(UI.fmt.date(e.date))}${e.project ? ' · ' + UI.esc(e.project) : ''}</p>
+    <p class="muted" style="margin:0 0 12px">${UI.esc(e.description)}</p>
+    <div class="table-wrap"><table class="data"><thead><tr><th>Account</th><th class="num">Debit</th><th class="num">Credit</th></tr></thead>
+      <tbody>${e.lines.map(l => `<tr><td><span class="mono">${UI.esc(l.code)}</span> ${UI.esc(l.account)}${l.party ? `<br><span class="muted">${UI.esc(l.party)}</span>` : ''}</td>
+        <td class="right">${l.debit ? UI.fmt.number(l.debit) : ''}</td><td class="right">${l.credit ? UI.fmt.number(l.credit) : ''}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><td><strong>Total</strong></td><td class="right"><strong>${UI.fmt.number(total)}</strong></td>
+        <td class="right"><strong>${UI.fmt.number(e.lines.reduce((s, l) => s + l.credit, 0))}</strong></td></tr></tfoot></table></div>`;
+  const footer = [{ label: 'Close', onClick: m => m.close() }];
+  if (e.print) footer.push({ label: 'Print voucher', onClick: () => {
+    const [kind, ref] = e.print.split('|');
+    printRecord(kind, ref || e.ref);
+  } });
+  if (COA_OPEN[e.kind]) footer.push({ label: 'Open the record', class: 'btn-primary', onClick: m => { m.close(); COA_OPEN[e.kind](e); } });
+  UI.modal({ title: e.ref, size: 'wide', body, footer });
+}
+
+PAGES['accounts'] = pageChartOfAccounts;
+PAGES['account'] = pageAccount;
+</script>
+
+  <script>
+/* =============================================================
    Alerts.html — Phase 12. The notification centre: the bell in
    the header, its dropdown, and the full list.
    ============================================================= */
@@ -22225,7 +22548,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'ac7344a9a489';
+window.PMS_BUILD = 'e42ba21d77a6';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
