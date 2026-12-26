@@ -15645,6 +15645,8 @@ async function pageSubBill(root, billId) {
   }
   // An administrator or SQS corrects the advance recovery on an approved bill (24 / 26 Nov 2026); the server sends this only to them.
   if (d.advanceCorrection) actions.push(`<button class="btn" id="sbAdvFix">Correct advance recovery</button>`);
+  // A quantity billed by mistake (26 Dec 2026); the server sends this only to those who may.
+  if (d.canCorrectQty) actions.push(`<button class="btn" id="sbQtyFix">Correct quantity</button>`);
   if (d.canPay) actions.push(`<button class="btn btn-primary" id="sbPay">Record payment</button>`);
 
   root.innerHTML =
@@ -15798,6 +15800,7 @@ async function pageSubBill(root, billId) {
     } catch (e) { UI.error('Could not open the bill for editing', e.message); }
   });
   on('sbAdvFix', () => subBillAdvanceDialog(billId, d));
+  on('sbQtyFix', () => subBillQuantityDialog(billId, d));
   on('sbUnapprove', () => openReasonModal({
     title: 'Reverse the approval of ' + billId,
     label: 'Why is the approval being reversed?',
@@ -15860,6 +15863,63 @@ function subBillAdvanceDialog(billId, d) {
         } }
     ]
   });
+}
+
+/**
+ * Lower a quantity billed by mistake on an approved bill (owner, 26 Dec 2026). Payments and the approval stand.
+ * The server works out what changes and it is shown before anything is saved.
+ */
+function subBillQuantityDialog(billId, d) {
+  const lines = d.items.filter(i => i.LineType === 'Work' && Number(i.CurrentQty) > 0);
+  const body = UI.el('div');
+  // Billed in full: the agreement most likely carries the same mistake, so its box is ticked to begin with.
+  body.innerHTML = `<p class="muted" style="margin-top:0">Type the correct quantity against the line that is wrong. It can only be lowered.
+      Payments and the approval stay as they are.</p>
+    <div class="table-wrap"><table class="lines"><thead><tr><th>Line</th><th>UOM</th><th class="num">Rate</th><th class="num">Agreement</th>
+      <th class="num">Billed</th><th class="num" style="width:120px">Correct quantity</th><th style="width:130px">Lower agreement too</th></tr></thead>
+      <tbody>${lines.map(i => `<tr data-line="${UI.esc(i.SubBillItemID)}"><td>${UI.esc(i.Description)}</td><td>${UI.esc(i.Unit)}</td><td class="num" style="white-space:nowrap">${cash(i.Rate)}</td>
+        <td class="num">${lineQty(i.ContractQty)}</td><td class="num">${lineQty(i.CurrentQty)}</td>
+        <td><input class="input" type="number" step="any" min="0" max="${Number(i.CurrentQty)}" value="${Number(i.CurrentQty)}" style="border:1px solid var(--border-strong,#9aa5b5);border-radius:6px;padding:5px 8px;text-align:right" aria-label="Correct quantity"></td>
+        <td><label class="checkbox"><input type="checkbox"${Number(i.CumulativeQty) >= Number(i.ContractQty) ? ' checked' : ''}> Yes</label></td></tr>`).join('')}</tbody></table></div>
+    <div class="field mt-8"><label for="qfReason">Reason *</label><textarea class="input" id="qfReason" rows="2"></textarea></div>
+    <div id="qfPlan" class="mt-8"></div>`;
+  const read = () => [...body.querySelectorAll('[data-line]')].map(tr => {
+    const i = lines.find(x => x.SubBillItemID === tr.dataset.line);
+    return { SubBillItemID: i.SubBillItemID, Quantity: tr.querySelector('input[type=number]').value, Agreement: tr.querySelector('input[type=checkbox]').checked, was: Number(i.CurrentQty) };
+  }).filter(l => l.Quantity === '' || Number(l.Quantity) !== l.was).map(({ was, ...l }) => l);
+  const plan = body.querySelector('#qfPlan');
+  let shownFor = '';
+  body.querySelector('table').addEventListener('input', () => { shownFor = ''; plan.innerHTML = ''; });
+  const show = p => {
+    const row = (label, k) => `<tr><td>${label}</td><td class="num">${cash(p.before[k])}</td><td class="num"><strong>${cash(p.after[k])}</strong></td></tr>`;
+    plan.innerHTML = `<div class="table-wrap"><table class="lines"><thead><tr><th>What changes</th><th class="num">Now</th><th class="num">Corrected</th></tr></thead><tbody>
+      ${p.changes.map(c => `<tr><td>${UI.esc(c.description)}</td><td class="num">${lineQty(c.qtyWas)}</td><td class="num"><strong>${lineQty(c.qty)}</strong></td></tr>` +
+        (c.agreementQty === null ? '' : `<tr><td class="muted">the same line on the agreement</td><td class="num">${lineQty(c.agreementWas)}</td><td class="num"><strong>${lineQty(c.agreementQty)}</strong></td></tr>`)).join('')}
+      ${row('Gross this bill', 'GrossAmount')}${row('Retention', 'RetentionAmount')}${p.before.TaxAmount ? row('Tax', 'TaxAmount') : ''}${row('Net payable', 'NetPayable')}
+      <tr><td>Paid to date</td><td class="num">${cash(p.paid)}</td><td class="num">${cash(p.paid)}</td></tr>
+      <tr><td><strong>Still to pay</strong></td><td class="num">${cash(p.before.NetPayable - p.paid)}</td><td class="num"><strong>${cash(p.after.NetPayable - p.paid)}</strong></td></tr>
+      ${p.before.ContractValue !== p.after.ContractValue ? row('Agreement value', 'ContractValue') : ''}</tbody></table></div>
+      <p class="muted">Nothing is saved yet. Press Save correction again to save it.</p>`;
+    plan.scrollIntoView({ block: 'nearest' });
+  };
+  UI.modal({ title: 'Correct quantity · ' + billId, size: 'wide', body, footer: [
+    { label: 'Cancel', onClick: m => m.close() },
+    { label: 'Save correction', class: 'btn-primary', onClick: async m => {
+      const Lines = read(), Reason = body.querySelector('#qfReason').value.trim();
+      if (!Lines.length) { UI.warn('Nothing changed', 'Type the correct quantity against the line that is wrong.'); return; }
+      if (!Reason) { UI.warn('Reason needed', 'Say why it is being corrected.'); return; }
+      const key = JSON.stringify(Lines);
+      m.busy(true);
+      try {
+        if (shownFor !== key) {
+          show((await api('correctSubBillQuantity', billId, { Lines, Check: true })).data);
+          shownFor = key; m.busy(false);
+          return;
+        }
+        const res = await api('correctSubBillQuantity', billId, { Lines, Reason });
+        m.close(); UI.success('Quantity corrected', res.message); navigate('subbill', billId);
+      } catch (e) { m.busy(false); shownFor = ''; plan.innerHTML = ''; UI.error('Could not correct the quantity', e.message); }
+    } }] });
 }
 
 function decideSubBillDialog(billId, action) {
@@ -22995,7 +23055,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'c1ec03f78246';
+window.PMS_BUILD = 'b60715226223';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
