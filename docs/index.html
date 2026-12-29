@@ -8878,7 +8878,8 @@ async function pagePurchaseOrderDetail(root, poId) {
       { key: 'OrderedQty', label: 'Ordered', align: 'right', render: i =>
         `${UI.fmt.number(i.OrderedQty, 3)} ${UI.esc(i.Unit)}` },
       { key: 'ReceivedQty', label: 'Received', align: 'right', render: i =>
-        i.ReceivedQty ? UI.fmt.number(i.ReceivedQty, 3) : '<span class="muted">—</span>' },
+        i.ReceivedQty ? UI.fmt.number(i.ReceivedQty, 3) : (d.rejectedItems || []).includes(i.POItemID)
+          ? UI.badge('Rejected', 'red') : '<span class="muted">—</span>' },
       { key: 'Rate', label: 'Rate', align: 'right', render: i => UI.fmt.number(i.Rate) }
     ].concat(d.items.some(i => i.DiscountAmount) ? [
       // Line discounts (19 Nov 2026): receipts value each line at its net rate.
@@ -9085,6 +9086,8 @@ function buildPoForm(existing, projects, vendors) {
   // reason and sends the order back for approval; dates and terms do not.
   const revising = !!(existing && existing.isRevision);
   const rateLocked = new Set((existing && existing.rateLockedItems) || []);
+  // Delivered and rejected whole (29 Dec 2026): may be taken off, even from an RFQ's order.
+  const rejected = new Set((existing && existing.rejectedItems) || []);
   const fields = [
     { name: 'ProjectID', label: 'Project', type: 'select', required: true, readonly: !!existing,
       options: projects.map(p => ({ value: p.ProjectID, label: p.ProjectName })) },
@@ -9200,7 +9203,8 @@ function buildPoForm(existing, projects, vendors) {
        <td><input class="input num" type="number" step="any" data-f="OrderedQty"
             value="${v.OrderedQty === undefined ? '' : v.OrderedQty}" style="text-align:right"
             ${received ? `min="${received}"` : ''}>
-            ${received ? `<div class="muted" style="font-size:11.5px;text-align:right">${UI.fmt.number(received)} received</div>` : ''}</td>
+            ${received ? `<div class="muted" style="font-size:11.5px;text-align:right">${UI.fmt.number(received)} received</div>`
+              : rejected.has(v.POItemID) ? '<div style="font-size:11.5px;text-align:right;color:var(--red-600);margin:3px 0">all rejected</div><button class="btn btn-sm" data-remove style="white-space:nowrap">Remove line</button>' : ''}</td>
        <td><input class="input" type="number" step="any" data-f="Rate"
             value="${v.Rate === undefined ? '' : v.Rate}" style="text-align:right">
             ${rateLocked.has(v.POItemID) ? '<div class="muted" style="font-size:11.5px;text-align:right">invoiced</div>' : ''}</td>
@@ -9210,7 +9214,7 @@ function buildPoForm(existing, projects, vendors) {
             value="${v.DiscountAmount ? v.DiscountAmount : ''}" style="text-align:right;min-width:100px"
             title="Fills itself from Disc % — or type rupees here with Disc % empty"></td>
        <td class="num" data-amount>0</td>
-       <td>${fromRfq || received ? '' : '<button class="btn btn-sm btn-ghost" data-remove>&times;</button>'}</td>`;
+       <td>${fromRfq || received || rejected.has(v.POItemID) ? '' : '<button class="btn btn-sm btn-ghost" data-remove title="Remove this line" aria-label="Remove this line">&times;</button>'}</td>`;
     tr.querySelectorAll('input').forEach(i => i.addEventListener('input', recalc));
     // An order from an RFQ keeps the quotation's items and rates; only the
     // quantity can change. A rate on an invoiced line is fixed.
@@ -23055,7 +23059,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'b60715226223';
+window.PMS_BUILD = 'cb2491a836bd';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
