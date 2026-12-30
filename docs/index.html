@@ -1291,7 +1291,7 @@ const UI = (() => {
     fields.forEach(f => {
       const v = data[f.name];
       if (f.required && (v === '' || v === undefined || (Array.isArray(v) && !v.length))) {
-        setFieldError(root, f.name, f.label + ' is required.');
+        setFieldError(root, f.name, f.label.replace(/ \*$/, '') + ' is required.');
         firstBad = firstBad || f.name;
       } else if (f.type === 'email' && v && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)) {
         setFieldError(root, f.name, 'Enter a valid email address.');
@@ -5344,6 +5344,54 @@ function bankFieldFor(cash) {
     hint: cash ? 'Printed on the voucher' : 'Needed for bank, cheque and online payments; printed on the voucher' }];
 }
 
+/**
+ * What a vendor or subcontractor payment is paid from: the bank, or for cash the working cash float (owner,
+ * 30 Dec 2026: "if cash selected then working cash float selection is mandatory"). Goes with wirePaidFrom.
+ */
+function paidFromFields() {
+  return bankFieldFor().concat([{ name: 'CashAccountID', label: 'Working cash float *', type: 'select',
+    options: [{ value: '', label: 'Choose the float' }], hint: ' ' }]);
+}
+
+/**
+ * Shows the float when the method is Cash and the bank otherwise. `projectsOf` gives the projects the payment is on,
+ * so only floats that pay for them are offered. The server checks the same.
+ */
+function wirePaidFrom(body, form, fields, projectsOf) {
+  const method = form.querySelector('[name="Method"]'), sel = form.querySelector('[name="CashAccountID"]');
+  const def = fields.find(f => f.name === 'CashAccountID');
+  const boxOf = name => { const x = form.querySelector(`[name="${name}"]`); return x && x.closest('.field'); };
+  const hint = boxOf('CashAccountID').querySelector('.hint');
+  let floats = null, asking = null;
+  const draw = () => {
+    if (!floats) return;
+    const on = [...new Set((projectsOf() || []).filter(p => p && p !== 'HEAD_OFFICE'))];
+    const fit = floats.filter(f => on.every(p => f.Projects.includes(p))), had = sel.value;
+    sel.innerHTML = '<option value="">Choose the float</option>' + fit.map(f =>
+      `<option value="${UI.esc(f.CashAccountID)}">${UI.esc(f.CashAccountID)} — ${UI.esc(f.Name || f.Holder)} (${UI.fmt.number(f.Balance)} in hand)</option>`).join('');
+    sel.value = fit.some(f => f.CashAccountID === had) ? had : fit.length === 1 ? fit[0].CashAccountID : '';
+    hint.textContent = fit.length ? 'The cash comes out of this float with the payment.'
+      : 'You have no working cash float for this project. Its holder can record this payment, or choose a bank method.';
+  };
+  const refresh = async () => {
+    const cash = method.value === 'Cash';
+    def.required = cash;
+    boxOf('CashAccountID').style.display = cash ? '' : 'none';
+    if (boxOf('BankAccount')) boxOf('BankAccount').style.display = cash ? 'none' : '';
+    if (!cash) { sel.value = ''; return; }
+    const bank = form.querySelector('[name="BankAccount"]');
+    if (bank) bank.value = '';
+    if (!floats) {
+      hint.textContent = 'Loading the floats…';
+      try { asking = asking || api('listPaymentFloats'); floats = (await asking).data.rows; }
+      catch (e) { asking = null; hint.textContent = 'Could not load the floats: ' + e.message; return; }
+    }
+    draw();
+  };
+  body.addEventListener('change', e => { if (e.target !== sel) refresh(); });
+  refresh();
+}
+
 function budgetView() {
   let v = 'both';
   try { v = localStorage.getItem('pms_budget_view') || 'both'; } catch (e) {}
@@ -6822,7 +6870,7 @@ async function openVendorPaymentForm(vendor, onSaved) {
         'over them by amount; change any line above.' },
     { name: 'Method', label: 'Method', type: 'select',
       options: (App.enums.PAYMENT_METHODS || ['Bank transfer', 'Cheque', 'Cash']) },
-    ...bankFieldFor(), { name: 'Reference', label: 'Cheque / transfer number' },
+    ...paidFromFields(), { name: 'Reference', label: 'Cheque / transfer number' },
     // Paid to a subcontractor's supplier, recovered from his bills (owner, 20 Nov 2026).
     { name: 'OnBehalfSubcontractorID', label: 'On behalf of a subcontractor', type: 'select', span: 2,
       options: behalfOptions, hint: ON_BEHALF_HINT + ' Not with several invoices on one cheque.' },
@@ -6908,6 +6956,12 @@ async function openVendorPaymentForm(vendor, onSaved) {
     if (t.checked !== all.checked) { t.checked = all.checked; t.dispatchEvent(new Event('change')); }
   }));
   taxField.addEventListener('change', splitTax);
+  wirePaidFrom(body, form, fields, () => {
+    const t = ticked();
+    if (t.length) return t.map(r => open[Number(r.dataset.i)].projectId);
+    const po = orders.find(x => x.POID === form.querySelector('[name="POID"]').value);
+    return [po ? po.ProjectID : form.querySelector('[name="ProjectID"]').value];
+  });
   UI.modal({
     title: 'Payment or advance — ' + vendor.CompanyName, size: 'wide', body,
     footer: [
@@ -13025,7 +13079,7 @@ async function expenseForm(existing, onSaved, fixedProjectId) {
 
   const values = existing ? Object.assign({}, existing) : {
     ProjectID: fixedProjectId || expState.projectId || (projects[0] && projects[0].ProjectID),
-    ExpenseDate: new Date().toISOString().slice(0, 10), PaymentMethod: 'Cash'
+    ExpenseDate: new Date().toISOString().slice(0, 10), PaymentMethod: 'Bank transfer'
   };
 
   const fields = [
@@ -13039,7 +13093,9 @@ async function expenseForm(existing, onSaved, fixedProjectId) {
     { name: 'CostCode', label: 'Cost code', placeholder: 'Optional — ties the spend to a budget line' },
     { name: 'Description', label: 'What was the money spent on', required: true, span: 2 },
     { name: 'Amount', label: 'Amount', type: 'number', required: true },
-    { name: 'PaymentMethod', label: 'Paid by', type: 'select', options: meta.methods },
+    // Cash is spent out of a float, on Working Cash (30 Dec 2026); entered here too it would count twice.
+    { name: 'PaymentMethod', label: 'Paid by', type: 'select', hint: 'Paid in cash? Record it in Working Cash, on the float it came from.',
+      options: withCurrent(meta.methods.filter(x => !/cash/i.test(x)), existing && existing.PaymentMethod) },
     { name: 'VendorID', label: 'Vendor (optional)', type: 'select',
       options: [{ value: '', label: '— none —' }].concat(
         vendors.map(v => ({ value: v.VendorID, label: v.CompanyName }))) },
@@ -14915,7 +14971,7 @@ async function pageAgreement(root, agreementId) {
     catch (e) { UI.error('Could not submit', e.message); }
   });
   on('agrRetention', () => releaseRetentionDialog(agreementId, p.retentionHeld,
-    d.canPay ? (d.bills || []).filter(b => b.IsApproved && Number(b.Outstanding) > 0) : [], Number(p.advanceDeductible) || 0));
+    d.canPay ? (d.bills || []).filter(b => b.IsApproved && Number(b.Outstanding) > 0) : [], Number(p.advanceDeductible) || 0, d.agreement.ProjectID));
   on('agrApprove', () => decideAgreementDialog(agreementId, 'APPROVE'));
   on('agrReturn', () => decideAgreementDialog(agreementId, 'RETURN'));
   on('agrReject', () => decideAgreementDialog(agreementId, 'REJECT'));
@@ -15039,13 +15095,17 @@ async function subAdvanceDialog(s, agreements, onDone) {
     { name: 'Amount', label: 'Amount', type: 'number', required: true },
     { name: 'PaymentDate', label: 'Date', type: 'date' },
     { name: 'Method', label: 'Paid by', type: 'select', options: ['Bank transfer', 'Cheque', 'Cash'] },
-    ...bankFieldFor(), { name: 'Reference', label: 'Cheque / transfer number' },
+    ...paidFromFields(), { name: 'Reference', label: 'Cheque / transfer number' },
     { name: 'Remarks', label: 'Remarks', type: 'textarea', span: 2 }
   ];
   const body = UI.el('div');
   const form = UI.form(fields, { PaymentDate: new Date().toISOString().slice(0, 10), Method: 'Bank transfer',
                                  AgreementID: live.length === 1 ? live[0].AgreementID : '' });
   body.appendChild(form);
+  wirePaidFrom(body, form, fields, () => {
+    const a = live.find(x => x.AgreementID === form.querySelector('[name="AgreementID"]').value);
+    return [a ? a.ProjectID : form.querySelector('[name="ProjectID"]').value];
+  });
   UI.modal({
     title: 'Advance to ' + s.CompanyName, body,
     footer: [
@@ -15069,7 +15129,7 @@ async function subAdvanceDialog(s, agreements, onDone) {
  * bills still owe is listed too, so one cheque and one voucher can cover both, less any advance he has not yet
  * worked off (22 Dec 2026).
  */
-function releaseRetentionDialog(agreementId, held, openBills, advance) {
+function releaseRetentionDialog(agreementId, held, openBills, advance, projectId) {
   const n2 = x => Math.round((Number(x) || 0) * 100) / 100;
   const bills = openBills || [];
   const fields = [
@@ -15077,7 +15137,7 @@ function releaseRetentionDialog(agreementId, held, openBills, advance) {
       hint: 'Up to ' + cash(held) + ' is held' },
     { name: 'PaymentDate', label: 'Date', type: 'date' },
     { name: 'Method', label: 'Paid by', type: 'select', options: ['Bank transfer', 'Cheque', 'Cash'] },
-    ...bankFieldFor(), { name: 'Reference', label: 'Cheque / transfer number' },
+    ...paidFromFields(), { name: 'Reference', label: 'Cheque / transfer number' },
     { name: 'Remarks', label: 'Reason (required)', type: 'textarea', required: true, span: 2,
       hint: 'e.g. defects liability period over' }
   ];
@@ -15144,6 +15204,7 @@ function releaseRetentionDialog(agreementId, held, openBills, advance) {
   box.querySelectorAll('.rr-amt').forEach(a => a.addEventListener('input', recount));
   retained.addEventListener('input', recount);
   recount();
+  wirePaidFrom(body, form, fields, () => [projectId]);
   UI.modal({
     title: 'Release retention', size: bills.length || advance > 0 ? 'wide' : 'narrow', body,
     footer: [
@@ -15796,7 +15857,7 @@ async function pageSubBill(root, billId) {
   on('sbApprove', () => decideSubBillDialog(billId, 'APPROVE'));
   on('sbReturn', () => decideSubBillDialog(billId, 'RETURN'));
   on('sbReject', () => decideSubBillDialog(billId, 'REJECT'));
-  on('sbPay', () => subPaymentDialog(billId, d.outstanding));
+  on('sbPay', () => subPaymentDialog(billId, d.outstanding, b.ProjectID));
   on('sbEdit', async () => {
     try {
       const ag = (await api('getAgreement', d.bill.AgreementID)).data;
@@ -15953,7 +16014,7 @@ function decideSubBillDialog(billId, action) {
 }
 
 
-function subPaymentDialog(billId, outstanding) {
+function subPaymentDialog(billId, outstanding, projectId) {
   const fields = [
     { name: 'Amount', label: 'Amount', type: 'number', required: true,
       hint: cash(outstanding) + ' is outstanding' },
@@ -15964,7 +16025,7 @@ function subPaymentDialog(billId, outstanding) {
     // bank transfer with no reference (found 24 Oct 2026).
     { name: 'Method', label: 'Method', type: 'select',
       options: ['Bank transfer', 'Cheque', 'Cash', 'Online'] },
-    ...bankFieldFor(), { name: 'Reference', label: 'Cheque / transfer number' },
+    ...paidFromFields(), { name: 'Reference', label: 'Cheque / transfer number' },
     { name: 'Remarks', label: 'Remarks', type: 'textarea', span: 2 }
   ];
   const body = UI.el('div');
@@ -15977,6 +16038,7 @@ function subPaymentDialog(billId, outstanding) {
     warn.classList.toggle('hidden', Number(e.target.value || 0) <= outstanding + 0.005);
   };
 
+  wirePaidFrom(body, form, fields, () => [projectId]);
   UI.modal({
     title: 'Record a payment', size: 'narrow', body,
     footer: [
@@ -16005,7 +16067,7 @@ function subPayBillsDialog(sub, bills, onSaved) {
   const fields = [
     { name: 'PaymentDate', label: 'Payment date', type: 'date', required: true, value: new Date().toISOString().slice(0, 10) },
     { name: 'Method', label: 'Method', type: 'select', options: ['Bank transfer', 'Cheque', 'Cash', 'Online'] },
-    ...bankFieldFor(), { name: 'Reference', label: 'Cheque / transfer number' },
+    ...paidFromFields(), { name: 'Reference', label: 'Cheque / transfer number' },
     { name: 'Remarks', label: 'Remarks', type: 'textarea', span: 2 }
   ];
   const body = UI.el('div');
@@ -16068,6 +16130,7 @@ function subPayBillsDialog(sub, bills, onSaved) {
     if (left > 0) UI.warn(`That is ${cash(left)} more than all his open bills come to; the rest is not allocated. Record it as an advance instead.`);
   };
 
+  wirePaidFrom(body, form, fields, () => ticked().map(r => bills[Number(r.dataset.i)].ProjectID));
   UI.modal({
     title: 'Pay bills — ' + sub.CompanyName, size: 'wide', body,
     footer: [
@@ -22426,7 +22489,8 @@ async function jnlSave(m, title, fn, done) {
 
 /** Money received, another payment, or a transfer: one amount from one account to another. */
 function openMoneyForm(kind, setup, projects, done) {
-  const money = setup.accounts.filter(a => a.money && a.id !== '1190'), other = setup.accounts.filter(a => !a.money);
+  // Cash is paid out of a float, on Working Cash (30 Dec 2026).
+  const money = setup.accounts.filter(a => a.money && a.id !== '1190' && !(kind === 'Payment' && a.id === '1195')), other = setup.accounts.filter(a => !a.money);
   const t = { Receipt: ['Money received', 'Received in', money, 'What it is', other, 'e.g. client payment: 1400; client advance: 2600; loan: 2700; owner\'s money: 3000'],
               Payment: ['Other payment', 'Paid from', money, 'What it is for', other, 'Vendors, subcontractors, salaries, floats and tax are paid on their own screens'],
               Transfer: ['Bank transfer', 'From', money, 'To', money, ''] }[kind];
@@ -23059,7 +23123,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = 'cb2491a836bd';
+window.PMS_BUILD = '82ac87cb0436';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
