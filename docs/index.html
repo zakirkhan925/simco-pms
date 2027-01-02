@@ -13975,7 +13975,7 @@ function subLedWindow() {
 }
 
 const SUBLED_TONE = { Bill: 'amber', Payment: 'green', Advance: 'blue',
-                      'Retention released': 'violet', 'Retention paid': 'green', 'Advance recovered': 'blue',
+                      'Retention bill': 'violet', 'Retention released': 'violet', 'Retention paid': 'green', 'Advance recovered': 'blue',
                       'Reversed payment': 'grey', Reversal: 'red' };
 
 async function loadSubLedger(subId) {
@@ -14638,9 +14638,10 @@ async function agreementForm(existing, subId, onSaved, fixedProjectId) {
                (p.Status === 'Active' ? '' : ' (' + p.Status + ')') })),
       // A draft or returned agreement can be moved to the right project
       // (owner's request, 16 Nov 2026); the server refuses once anything is billed or paid.
-      readonly: !!existing && ['Draft', 'Returned'].indexOf(existing.Status) === -1,
-      hint: projects.length ? (existing && ['Draft', 'Returned'].indexOf(existing.Status) !== -1
-        ? 'Can be changed until the agreement is approved' : '') : 'No open projects — create one first' },
+      // An administrator may still move an approved one with nothing on it (2 Jan 2027).
+      readonly: !!existing && ['Draft', 'Returned'].indexOf(existing.Status) === -1 && !can('*'),
+      hint: projects.length ? (!existing ? '' : ['Draft', 'Returned'].indexOf(existing.Status) !== -1
+        ? 'Can be changed until the agreement is approved' : can('*') ? 'Can be changed while nothing is billed or paid on it' : '') : 'No open projects — create one first' },
     { name: 'SubcontractorID', label: 'Subcontractor', type: 'select', required: true,
       options: subs.map(x => ({ value: x.SubcontractorID, label: x.CompanyName + ' (' + x.Trade + ')' })),
       readonly: !!existing },
@@ -14830,7 +14831,7 @@ async function pageAgreement(root, agreementId) {
        </div>
      </div>
      ${(d.retentionReleases || []).length ? `<div class="card" style="margin-top:16px">
-       <div class="card-head"><h3>Retention released</h3></div>
+       <div class="card-head"><h3>Retention released and paid together</h3><span class="muted" style="font-size:12.5px">before retention bills (2 Jan 2027)</span></div>
        <div id="agrReleases"></div>
      </div>` : ''}
      ${(d.rateRevisions || []).length ? `<div class="card" style="margin-top:16px">
@@ -14886,7 +14887,8 @@ async function pageAgreement(root, agreementId) {
   UI.table(document.getElementById('agrBills'), {
     columns: [
       { key: 'SubBillID', label: 'Bill', width: '105px',
-        render: r => `<a href="#" class="link" data-bill="${r.SubBillID}">${r.SubBillID}</a>` },
+        render: r => `<a href="#" class="link" data-bill="${r.SubBillID}">${r.SubBillID}</a>` +
+          (r.BillType === 'Retention' ? '<br><span class="muted" style="font-size:12px">Retention bill</span>' : '') },
       { key: 'PeriodTo', label: 'Period to', width: '110px', render: r => UI.fmt.date(r.PeriodTo) },
       { key: 'GrossAmount', label: 'Work done', align: 'right', render: r => cash(r.GrossAmount) },
       { key: 'RetentionAmount', label: 'Retention', align: 'right', render: r => cash(r.RetentionAmount) },
@@ -14970,8 +14972,7 @@ async function pageAgreement(root, agreementId) {
     try { UI.success((await api('submitAgreement', agreementId)).message); navigate('agreement', agreementId); }
     catch (e) { UI.error('Could not submit', e.message); }
   });
-  on('agrRetention', () => releaseRetentionDialog(agreementId, p.retentionHeld,
-    d.canPay ? (d.bills || []).filter(b => b.IsApproved && Number(b.Outstanding) > 0) : [], Number(p.advanceDeductible) || 0, d.agreement.ProjectID));
+  on('agrRetention', () => releaseRetentionDialog(agreementId, p.retentionHeld, Number(p.advanceDeductible) || 0));
   on('agrApprove', () => decideAgreementDialog(agreementId, 'APPROVE'));
   on('agrReturn', () => decideAgreementDialog(agreementId, 'RETURN'));
   on('agrReject', () => decideAgreementDialog(agreementId, 'REJECT'));
@@ -15125,120 +15126,40 @@ async function subAdvanceDialog(s, agreements, onDone) {
 }
 
 /**
- * Hand back retention held on this agreement's bills (owner's decision, 23 Oct 2026). What the agreement's
- * bills still owe is listed too, so one cheque and one voucher can cover both, less any advance he has not yet
- * worked off (22 Dec 2026).
+ * Releases retention as a bill (owner, 2 Jan 2027): no bank or cheque here. It is payable at once, and the accounts pay
+ * it as any bill, alone or with his others on one cheque. An advance he has not worked off comes off it.
  */
-function releaseRetentionDialog(agreementId, held, openBills, advance, projectId) {
+function releaseRetentionDialog(agreementId, held, advance) {
   const n2 = x => Math.round((Number(x) || 0) * 100) / 100;
-  const bills = openBills || [];
   const fields = [
-    { name: 'Amount', label: 'Amount to release', type: 'number', required: true,
-      hint: 'Up to ' + cash(held) + ' is held' },
-    { name: 'PaymentDate', label: 'Date', type: 'date' },
-    { name: 'Method', label: 'Paid by', type: 'select', options: ['Bank transfer', 'Cheque', 'Cash'] },
-    ...paidFromFields(), { name: 'Reference', label: 'Cheque / transfer number' },
-    { name: 'Remarks', label: 'Reason (required)', type: 'textarea', required: true, span: 2,
-      hint: 'e.g. defects liability period over' }
+    { name: 'Amount', label: 'Retention to release', type: 'number', required: true, hint: cash(held) + ' is held' },
+    { name: 'BillDate', label: 'Date', type: 'date', required: true },
+    ...(advance > 0 ? [{ name: 'AdvanceRecovery', label: 'Less advance not yet recovered', type: 'number', hint: cash(advance) + ' is still to be recovered' }] : []),
+    { name: 'Remarks', label: 'Reason', type: 'textarea', required: true, span: 2, hint: 'e.g. work complete, defects period over' }
   ];
   const body = UI.el('div');
-  const form = UI.form(fields, { Amount: held, PaymentDate: new Date().toISOString().slice(0, 10), Method: 'Bank transfer' });
-  const box = UI.el('div');
-  if (bills.length) {
-    box.innerHTML = `<p class="muted" style="margin:0 0 6px">Bills of this agreement still to be paid. Tick one to pay it on the same cheque.</p>
-      <div class="table-wrap"><table class="data" id="rrBills"><thead><tr><th style="width:28px"></th><th>Bill</th><th>Date</th>
-        <th class="num">Net payable</th><th class="num">Outstanding</th><th class="num" style="width:140px">Pay now</th></tr></thead>
-      <tbody>${bills.map((b, i) => `<tr data-i="${i}"><td><input type="checkbox" class="rr-tick" aria-label="Pay ${UI.esc(b.SubBillID)}"></td>
-        <td class="mono">${UI.esc(b.BillNumber && b.BillNumber !== b.SubBillID ? b.BillNumber + ' · ' + b.SubBillID : b.SubBillID)}</td>
-        <td>${UI.esc(b.BillDate ? UI.fmt.date(b.BillDate) : '')}</td><td class="num">${cash(b.NetPayable)}</td>
-        <td class="num">${cash(b.Outstanding)}</td>
-        <td class="num"><input class="input rr-amt" type="number" step="0.01" min="0" value="${b.Outstanding}" disabled
-          style="text-align:right"></td></tr>`).join('')}</tbody></table></div>
-      <div style="height:12px"></div>`;
-    body.appendChild(box);
-  }
-  const adv = UI.el('div');
-  if (advance > 0) {
-    adv.innerHTML = `<div class="filters" style="margin:0 0 6px;align-items:center">
-        <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="rrAdvTick" checked>
-          <span>Deduct advance not yet recovered (<strong>${cash(advance)}</strong>)</span></label>
-        <input class="input" type="number" step="0.01" min="0" id="rrAdv" aria-label="Advance to deduct" style="width:140px;text-align:right">
-      </div><p id="rrAdvNote" style="margin:0 0 10px;font-size:12.5px"></p>`;
-    body.appendChild(adv);
-  }
+  const form = UI.form(fields, { Amount: held, AdvanceRecovery: Math.min(advance, held), BillDate: new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10) });
   body.appendChild(form);
-  const totalLine = UI.el('p', { id: 'rrTotal' });
-  totalLine.style.cssText = 'margin:12px 0 14px;text-align:right';
-  if (bills.length || advance > 0) body.appendChild(totalLine);
-  const ticked = () => Array.from(box.querySelectorAll('#rrBills tbody tr')).filter(r => r.querySelector('.rr-tick').checked)
-    .map(r => ({ SubBillID: bills[Number(r.dataset.i)].SubBillID, Amount: n2(r.querySelector('.rr-amt').value),
-                 owed: bills[Number(r.dataset.i)].Outstanding }));
-  const retained = form.querySelector('[name="Amount"]');
-  const advTick = adv.querySelector('#rrAdvTick'), advAmt = adv.querySelector('#rrAdv');
-  let advTyped = false;   // until he types his own figure, the deduction follows what is on the payment
-  const deduction = () => advTick && advTick.checked ? n2(advAmt.value) : 0;
-  const recount = () => {
-    const due = n2(ticked().reduce((s, l) => s + l.Amount, 0)), ret = n2(retained.value);
-    if (advTick) {
-      advAmt.disabled = !advTick.checked;
-      if (!advTyped) advAmt.value = Math.max(0, Math.min(advance, n2(due + ret)));
-      const left = n2(advance - deduction());
-      const note = adv.querySelector('#rrAdvNote');
-      note.textContent = left > 0 ? `He will still owe ${cash(left)} of the advance after this payment.` : 'The advance is fully recovered.';
-      note.style.color = left > 0 ? 'var(--warn, #b45309)' : 'var(--text-muted)';
-    }
-    totalLine.innerHTML = `Bills ${UI.esc(cash(due))} + retention ${UI.esc(cash(ret))}` +
-      (deduction() ? ` − advance ${UI.esc(cash(deduction()))}` : '') +
-      ` = <strong>${UI.esc(cash(n2(due + ret - deduction())))} on this payment</strong>`;
+  const line = UI.el('p', { style: 'margin:12px 0 0;text-align:right' });
+  body.appendChild(line);
+  const val = k => { const x = form.querySelector(`[name="${k}"]`); return x ? n2(x.value) : 0; };
+  const draw = () => {
+    const a = val('Amount'), r = val('AdvanceRecovery');
+    line.innerHTML = `Retention ${UI.esc(cash(a))}` + (advance > 0 ? ` − advance ${UI.esc(cash(r))}` : '') + ` = <strong>${UI.esc(cash(n2(a - r)))} to be paid</strong>`;
   };
-  if (advTick) {
-    advTick.addEventListener('change', () => { advTyped = false; recount(); });
-    advAmt.addEventListener('input', () => { advTyped = true; recount(); });
-  }
-  box.querySelectorAll('.rr-tick').forEach(t => t.addEventListener('change', () => {
-    const amt = t.closest('tr').querySelector('.rr-amt');
-    amt.disabled = !t.checked;
-    if (!t.checked) amt.value = bills[Number(t.closest('tr').dataset.i)].Outstanding;
-    recount();
-  }));
-  box.querySelectorAll('.rr-amt').forEach(a => a.addEventListener('input', recount));
-  retained.addEventListener('input', recount);
-  recount();
-  wirePaidFrom(body, form, fields, () => [projectId]);
-  UI.modal({
-    title: 'Release retention', size: bills.length || advance > 0 ? 'wide' : 'narrow', body,
-    footer: [
-      { label: 'Cancel', onClick: m => m.close() },
-      { label: 'Release', class: 'btn-primary', onClick: async m => {
-          const data = UI.validate(form, fields);
-          if (!data) return;
-          const lines = ticked();
-          const bad = lines.find(l => !(l.Amount > 0) || l.Amount > l.owed + 0.005);
-          if (bad) {
-            UI.warn(!(bad.Amount > 0) ? `Enter what is paid against ${bad.SubBillID}, or untick it.`
-              : `${bad.SubBillID} has only ${cash(bad.owed)} outstanding.`);
-            return;
-          }
-          const off = deduction(), gross = n2(lines.reduce((s, l) => s + l.Amount, 0) + n2(data.Amount));
-          if (off < 0 || off > advance + 0.005) { UI.warn(`The advance left to recover is ${cash(advance)}.`); return; }
-          if (off > gross + 0.005) { UI.warn(`The advance deducted is more than this payment (${cash(gross)}).`); return; }
-          if (off) data.AdvanceDeduction = off;
-          if (lines.length) data.Lines = lines.map(l => ({ SubBillID: l.SubBillID, Amount: l.Amount }));
-          m.busy(true);
-          let res;
-          try { res = await api('releaseSubcontractorRetention', agreementId, data); }
-          catch (e) { m.busy(false); UI.error('Could not release retention', e.message); return; }
-          m.close();
-          const printId = (res.data && (res.data.PaymentGroup || (res.data.payment || {}).SubPaymentID)) || '';
-          const done = mm => { mm.close(); navigate('agreement', agreementId); };
-          // Printed on a click of its own, so the browser does not block the print window.
-          UI.modal({ title: 'Retention released', size: 'narrow', body: UI.el('p', { text: res.message }), footer: [
-            { label: 'Close', onClick: done },
-            ...(printId ? [{ label: 'Print voucher', class: 'btn-primary', onClick: mm => { printRecord('SUBPAY', printId); done(mm); } }] : [])
-          ] });
-        } }
-    ]
-  });
+  form.addEventListener('input', draw);
+  draw();
+  UI.modal({ title: 'Release retention · ' + agreementId, body, footer: [
+    { label: 'Cancel', onClick: m => m.close() },
+    { label: 'Post retention bill', class: 'btn-primary', onClick: async m => {
+      const data = UI.validate(form, fields);
+      if (!data) return;
+      m.busy(true);
+      try {
+        const res = await api('postRetentionBill', agreementId, data);
+        m.close(); UI.success('Retention bill posted', res.message); navigate('subbill', res.data.bill.SubBillID);
+      } catch (e) { m.busy(false); UI.error('Could not release the retention', e.message); }
+    } }] });
 }
 
 function decideAgreementDialog(agreementId, action) {
@@ -15705,6 +15626,7 @@ async function pageSubBill(root, billId) {
     actions.push(`<button class="btn btn-danger" id="sbReject">Reject</button>`);
     actions.push(`<button class="btn btn-primary" id="sbApprove">Approve</button>`);
   }
+  if (d.canCancelRetention) actions.push(`<button class="btn btn-danger" id="sbCancelRet">Cancel retention bill</button>`);
   if (d.canReverseApproval) {
     actions.push(`<button class="btn btn-danger" id="sbUnapprove">Reverse approval</button>`);
   }
@@ -15722,6 +15644,8 @@ async function pageSubBill(root, billId) {
         UI.esc(x.SubBillID || ('advance on ' + x.AgreementID))).join(', ') + '.' : '') + '</div>' : '') +
     pageHead(billId, (d.subcontractor ? d.subcontractor.CompanyName : '') +
       ' · ' + (d.agreement ? d.agreement.AgreementID : ''), actions.join(' ')) +
+    (d.retention ? `<div class="card" style="margin-bottom:16px"><div class="card-head"><h3>Retention released</h3>
+        <span class="muted" style="font-size:12.5px">what was kept from his bills on ${UI.esc(b.AgreementID)}</span></div><div id="sbRetention"></div></div>` : '') +
     ((d.items || []).length
       ? `<div class="card" style="margin-bottom:16px">
            <div class="card-head"><h3>Measurement for this period</h3>
@@ -15764,12 +15688,13 @@ async function pageSubBill(root, billId) {
          <div class="card-head"><h3>What is payable</h3>${UI.badge(b.Status, SUBBILL_TONE[b.Status])}</div>
          <div class="card-body">
            <dl class="dl">
-             <dt>Period</dt><dd>${UI.fmt.date(b.PeriodFrom)} — ${UI.fmt.date(b.PeriodTo)}</dd>
+             ${d.retention ? '' : `<dt>Period</dt><dd>${UI.fmt.date(b.PeriodFrom)} — ${UI.fmt.date(b.PeriodTo)}</dd>`}
              <dt>Bill date</dt><dd>${UI.fmt.date(b.BillDate)}</dd>
            </dl>
            <div class="totals-strip">
-             <div><span>Work done this period</span><span id="sbGross">${cash(b.GrossAmount)}</span></div>
-             <div><span>Less retention</span><span id="sbRet">−${cash(b.RetentionAmount)}</span></div>
+             ${d.retention ? `<div><span>Retention released</span><span id="sbRet">${cash(d.retention.released)}</span></div>`
+               : `<div><span>Work done this period</span><span id="sbGross">${cash(b.GrossAmount)}</span></div>
+             <div><span>Less retention</span><span id="sbRet">−${cash(b.RetentionAmount)}</span></div>`}
              <div><span>Less advance recovery</span><span id="sbAdv">−${cash(b.AdvanceRecovery)}</span></div>
              ${b.OtherRecovery ? `<div><span>Less recovery (damage / penalty)</span><span>−${cash(b.OtherRecovery)}</span></div>` +
                // The recovery notes it deducted, by number (owner, 30 Nov 2026).
@@ -15794,6 +15719,21 @@ async function pageSubBill(root, billId) {
          </div>
        </div>
      </div>`;
+
+  if (d.retention) {
+    const t = d.retention;
+    UI.table(document.getElementById('sbRetention'), {
+      columns: [
+        { key: 'SubBillID', label: 'Bill', render: r => r.total ? `<strong>${UI.esc(r.total)}</strong>` : `<a href="#" class="link" data-rbill="${UI.esc(r.SubBillID)}">${UI.esc(r.SubBillID)}</a>` },
+        { key: 'BillDate', label: 'Date', render: r => r.total ? '' : UI.fmt.date(r.BillDate) },
+        { key: 'GrossAmount', label: 'Work done', align: 'right', render: r => r.total ? '' : cash(r.GrossAmount) },
+        { key: 'Retention', label: 'Retention', align: 'right', render: r => r.total ? `<strong>${cash(r.Retention)}</strong>` : cash(r.Retention) }
+      ],
+      rows: t.bills.concat([{ total: 'Retention kept', Retention: t.kept }], t.releasedBefore ? [{ total: 'Less released before', Retention: -t.releasedBefore }] : [],
+        [{ total: 'Released on this bill', Retention: t.released }, { total: 'Still held', Retention: t.left }])
+    });
+    root.querySelectorAll('[data-rbill]').forEach(x => { x.onclick = e => { e.preventDefault(); navigate('subbill', x.dataset.rbill); }; });
+  }
 
   // The record carries Method and Reference — the old column keys named fields
   // that do not exist, so both columns were always blank.
@@ -15866,6 +15806,16 @@ async function pageSubBill(root, billId) {
   });
   on('sbAdvFix', () => subBillAdvanceDialog(billId, d));
   on('sbQtyFix', () => subBillQuantityDialog(billId, d));
+  on('sbCancelRet', () => openReasonModal({
+    title: 'Cancel ' + billId, label: 'Why is it being cancelled?', confirmLabel: 'Cancel retention bill', danger: true,
+    intro: `Nothing is paid on it. <strong>${cash(d.retention.released)}</strong> is held again on ${UI.esc(b.AgreementID)}` +
+      (Number(b.AdvanceRecovery) ? ', and the advance it recovered is still to be recovered.' : '.'),
+    onConfirm: async reason => {
+      const res = await api('cancelRetentionBill', billId, reason);
+      UI.success('Cancelled', res.message);
+      navigate('subbill', billId);
+    }
+  }));
   on('sbUnapprove', () => openReasonModal({
     title: 'Reverse the approval of ' + billId,
     label: 'Why is the approval being reversed?',
@@ -16085,7 +16035,7 @@ function subPayBillsDialog(sub, bills, onSaved) {
         <th class="num" style="width:140px">Pay now</th></tr></thead>
       <tbody>${bills.map((b, i) => `<tr data-i="${i}">
         <td><input type="checkbox" class="spb-tick"></td>
-        <td class="mono">${UI.esc(b.BillNumber && b.BillNumber !== b.SubBillID ? b.BillNumber + ' · ' + b.SubBillID : b.SubBillID)}</td>
+        <td class="mono">${UI.esc(b.BillNumber && b.BillNumber !== b.SubBillID ? b.BillNumber + ' · ' + b.SubBillID : b.SubBillID)}${b.BillType === 'Retention' ? '<br><span class="muted">Retention bill</span>' : ''}</td>
         <td>${UI.esc(b.ProjectName || b.ProjectID)}</td><td class="mono">${UI.esc(b.AgreementID)}</td>
         <td>${UI.esc(b.BillDate ? UI.fmt.date(b.BillDate) : '')}</td>
         <td class="num">${cash(b.NetPayable)}</td><td class="num">${cash(b.Paid)}</td><td class="num">${cash(b.Outstanding)}</td>
@@ -21155,12 +21105,19 @@ const PRINT_BODIES = {
         <dt>Project</dt><dd>${both(b.ProjectID, L.ProjectID)}</dd>
         ${b.BillNumber && b.BillNumber !== b.SubBillID ? `<dt>Bill number</dt><dd>${UI.esc(b.BillNumber)}</dd>` : ''}
         <dt>Bill date</dt><dd>${UI.esc(UI.fmt.date(b.BillDate))}</dd>
-        <dt>Period</dt><dd>${UI.esc(UI.fmt.date(b.PeriodFrom))} to ${UI.esc(UI.fmt.date(b.PeriodTo))}</dd>
+        ${d.retention ? '<dt>Type</dt><dd>Retention bill</dd>' : `<dt>Period</dt><dd>${UI.esc(UI.fmt.date(b.PeriodFrom))} to ${UI.esc(UI.fmt.date(b.PeriodTo))}</dd>`}
         <dt>Status</dt><dd>${UI.esc(b.Status)}</dd>
-        ${b.ApprovedBy ? `<dt>Approved by</dt><dd>${both(b.ApprovedBy, L.ApprovedBy)}${b.ApprovedAt
+        ${b.ApprovedBy ? `<dt>${d.retention ? 'Released' : 'Approved'} by</dt><dd>${both(b.ApprovedBy, L.ApprovedBy)}${b.ApprovedAt
           ? ' on ' + UI.esc(UI.fmt.date(b.ApprovedAt)) : ''}</dd>` : ''}
       </dl>
-      ${items.length ? `<table>
+      ${d.retention ? `<table>
+        <thead><tr><th>Bill</th><th>Date</th><th class="r">Work done</th><th class="r">Retention kept</th></tr></thead>
+        <tbody>${d.retention.bills.map(r => `<tr><td>${UI.esc(r.SubBillID)}</td><td>${UI.esc(UI.fmt.date(r.BillDate))}</td><td class="r">${n(r.GrossAmount)}</td><td class="r">${n(r.Retention)}</td></tr>`).join('')}
+        <tr class="total"><td colspan="3">Retention kept</td><td class="r">${n(d.retention.kept)}</td></tr>
+        ${d.retention.releasedBefore ? `<tr><td colspan="3">Less released before</td><td class="r">− ${n(d.retention.releasedBefore)}</td></tr>` : ''}
+        <tr><td colspan="3">Released on this bill</td><td class="r"><strong>${n(d.retention.released)}</strong></td></tr>
+        <tr><td colspan="3">Still held</td><td class="r">${n(d.retention.left)}</td></tr></tbody>
+      </table>` : items.length ? `<table>
         <thead><tr><th>Description</th><th>Unit</th><th class="r">Rate</th><th class="r">Contract qty</th>
           <th class="r">Previous</th><th class="r">This bill</th><th class="r">Cumulative</th>
           <th class="r">Previous amount</th><th class="r">This bill amount</th><th class="r">Cumulative amount</th></tr></thead>
@@ -21177,8 +21134,9 @@ const PRINT_BODIES = {
           <td class="r">${n(i.CumulativeAmount)}</td></tr>`).join('')}</tbody>
       </table>` : '<p class="muted">Lump-sum bill — no measured lines.</p>'}
       <table class="summary">
-        <tr><td>Work done this period</td><td class="r">${money(b.GrossAmount)}</td></tr>
-        <tr><td>Less retention</td><td class="r">− ${n(b.RetentionAmount)}</td></tr>
+        ${d.retention ? `<tr><td>Retention released</td><td class="r">${money(d.retention.released)}</td></tr>`
+          : `<tr><td>Work done this period</td><td class="r">${money(b.GrossAmount)}</td></tr>
+        <tr><td>Less retention</td><td class="r">− ${n(b.RetentionAmount)}</td></tr>`}
         <tr><td>Less advance recovery</td><td class="r">− ${n(b.AdvanceRecovery)}</td></tr>
         ${Number(b.OtherRecovery) ? `<tr><td>Less recovery (damage / wastage / penalty)${(d.recoveries || []).length
             // The recovery notes it deducted, by number (owner, 30 Nov 2026).
@@ -21623,7 +21581,7 @@ function paymentVoucherHtml(p) {
     gross = Number(pay.Amount) || 0; method = pay.Method || '';
     const what = { Advance: 'Advance', Retention: 'Retention release', Bill: 'Bill payment' }[pay.PaymentType] || 'Payment';
     const b = d.bill;
-    desc = what + (b ? ' against bill ' + (b.BillNumber && b.BillNumber !== b.SubBillID ? b.BillNumber : b.SubBillID) : '') +
+    desc = what + (b ? (b.BillType === 'Retention' ? ' against retention bill ' : ' against bill ') + (b.BillNumber && b.BillNumber !== b.SubBillID ? b.BillNumber : b.SubBillID) : '') +
       (d.agreement ? ' (' + d.agreement.AgreementID + (d.agreement.Scope ? ' — ' + d.agreement.Scope : '') + ')' : '') +
       (pay.Remarks ? ' — ' + pay.Remarks : '') +
       // Moved when its agreement was superseded (15 Dec 2026): where it was first paid.
@@ -21687,7 +21645,7 @@ function paymentVoucherHtml(p) {
   const lines = grp && k === 'SUBPAY'
     ? grp.lines.map(l => l.PaymentType === 'Advance'
         ? [payee, lineProj(l), 'Advance recovered, ' + l.AgreementID + (l.Status === 'Reversed' ? ' — reversed' : ''), 0, -Number(l.Amount) || 0]
-        : [payee, lineProj(l), (l.PaymentType === 'Retention' ? 'Retention release' : 'Bill ' + billName(l)) + (l.AgreementID ? ', ' + l.AgreementID : '') +
+        : [payee, lineProj(l), (l.PaymentType === 'Retention' ? 'Retention release' : (l.BillType === 'Retention' ? 'Retention bill ' : 'Bill ') + billName(l)) + (l.AgreementID ? ', ' + l.AgreementID : '') +
         (Number(l.BillNet) && Number(l.Amount) < Number(l.BillNet) ? ' — part payment of ' + n2(l.BillNet) : '') +
         (l.Status === 'Reversed' ? ' — reversed' : ''), Number(l.Amount) || 0, 0])
     : grp
@@ -21785,7 +21743,7 @@ function buildPrintHtml(p) {
   if (p.kind === 'VENDORPAY' || p.kind === 'SUBPAY' || p.kind === 'CASHISSUE' || p.kind === 'PAYROLLPAY') return paymentVoucherHtml(p);
   if (p.kind === 'REPORT') return buildReportPrintHtml(p);
   const c = p.company;
-  const title = PRINT_TITLES[p.kind] || 'Document';
+  const title = p.kind === 'SUBBILL' && p.data.retention ? 'Retention bill' : PRINT_TITLES[p.kind] || 'Document';
   const rows = flattenForPrint(p);
   const isNum = h => /qty|quantity|rate|amount|value|total/i.test(h);
   const ref = rows.ref || '';
@@ -23174,7 +23132,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '99b934222754';
+window.PMS_BUILD = 'e74a5fc8dcab';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
