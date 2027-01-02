@@ -16708,6 +16708,55 @@ async function cashAccountEditDialog(a, canMove, paysNow) {
 
 /* ------------------------------------------------- ONE FLOAT AND ITS LEDGER */
 
+/**
+ * Old payments saved as Cash with no float behind them (owner, 30 Dec 2026): tick the ones paid from this float. The
+ * payments keep their number, date and voucher; the float gets the entries it never had.
+ */
+async function cashLinkDialog(accountId, account, onDone) {
+  let d;
+  try { d = (await api('listUnlinkedCashPayments', accountId)).data; }
+  catch (e) { UI.error('Could not load the payments', e.message); return; }
+  const body = UI.el('div');
+  const open = d.closedThrough ? d.rows.filter(r => r.date <= d.closedThrough) : [];
+  body.innerHTML = `<p class="muted" style="margin-top:0">Payments saved in cash with no float. Tick the ones ${UI.esc(account.CustodianName || '')} paid out of this float.
+      Each payment keeps its number, date and voucher.</p>
+    ${open.length ? `<div class="banner banner-info" style="margin-bottom:10px"><div>This float is reported and approved up to <strong>${UI.fmt.date(d.closedThrough)}</strong>. Payments dated up to then
+      enter the float on <strong>${UI.fmt.date(open[0].floatDate)}</strong>, with the real date written on the entry. The approved report does not change.</div></div>` : ''}
+    <div class="table-wrap" style="max-height:44vh;overflow:auto"><table class="data" id="lkTable"><thead><tr><th style="width:28px"><input type="checkbox" id="lkAll" aria-label="Tick all"></th>
+      <th>Payment</th><th>Paid on</th><th>In the float on</th><th>Paid to</th><th class="num">Amount</th></tr></thead><tbody>
+      ${d.rows.map((r, i) => `<tr><td><input type="checkbox" data-i="${i}" aria-label="Link ${UI.esc(r.id)}"></td>
+        <td><span class="mono">${UI.esc(r.id)}</span>${r.sameAs.length ? `<br><span style="color:var(--red-600);font-size:12px">Same as ${UI.esc(r.sameAs.join(', '))}? Check it is not entered twice</span>` : ''}
+          ${r.inFloat.length ? `<br><span style="color:var(--red-600);font-size:12px">The float has ${UI.esc(r.inFloat.join(', '))} for the same amount that day</span>` : ''}</td>
+        <td>${UI.fmt.date(r.date)}</td><td>${r.floatDate === r.date ? '<span class="muted">same day</span>' : UI.fmt.date(r.floatDate)}</td>
+        <td>${UI.esc(r.party)}${r.remarks ? `<br><span class="muted" style="font-size:12px">${UI.esc(r.remarks)}</span>` : ''}</td><td class="num" style="white-space:nowrap">${cash(r.amount)}</td></tr>`).join('')}</tbody></table></div>
+    <div class="totals-strip mt-8"><div><span>Float balance now</span><strong>${cash(d.balance)}</strong></div>
+      <div><span id="lkCount">Nothing ticked</span><strong id="lkTotal">—</strong></div><div class="grand"><span>Balance after linking</span><strong id="lkAfter">${cash(d.balance)}</strong></div></div>
+    <div class="field mt-8"><label for="lkReason">Reason *</label><input class="input" id="lkReason" placeholder="e.g. Paid from this float, saved before a float was asked for"></div>`;
+  const boxes = [...body.querySelectorAll('[data-i]')], ticked = () => boxes.filter(b => b.checked).map(b => d.rows[Number(b.dataset.i)]);
+  const recount = () => {
+    const t = ticked(), total = Math.round(t.reduce((s, r) => s + r.amount, 0) * 100) / 100;
+    body.querySelector('#lkCount').textContent = t.length ? `${t.length} payment${t.length === 1 ? '' : 's'} ticked` : 'Nothing ticked';
+    body.querySelector('#lkTotal').textContent = t.length ? '− ' + cash(total) : '—';
+    const after = body.querySelector('#lkAfter');
+    after.textContent = cash(Math.round((d.balance - total) * 100) / 100);
+    after.style.color = d.balance - total < 0 ? 'var(--red-600)' : '';
+  };
+  boxes.forEach(b => { b.onchange = recount; });
+  body.querySelector('#lkAll').onchange = e => { boxes.forEach(b => { b.checked = e.target.checked; }); recount(); };
+  UI.modal({ title: 'Link old cash payments · ' + accountId, size: 'wide', body, footer: [
+    { label: 'Cancel', onClick: m => m.close() },
+    { label: 'Link to this float', class: 'btn-primary', onClick: async m => {
+      const t = ticked(), Reason = body.querySelector('#lkReason').value.trim();
+      if (!t.length) { UI.warn('Tick the payments', 'Tick the payments that were paid out of this float.'); return; }
+      if (!Reason) { UI.warn('Reason needed', 'Say why they are being linked.'); return; }
+      m.busy(true);
+      try {
+        const res = await api('linkCashPayments', accountId, { PaymentIDs: t.map(r => r.id), Reason });
+        m.close(); UI.success('Linked', res.message); onDone();
+      } catch (e) { m.busy(false); UI.error('Nothing was linked', e.message); }
+    } }] });
+}
+
 async function pageCashAccount(root, accountId) {
   if (!accountId) { navigate('cash'); return; }
   const d = (await api('getCashAccount', accountId)).data;
@@ -16720,6 +16769,7 @@ async function pageCashAccount(root, accountId) {
     actions.push(`<button class="btn" id="cashReportBtn">Draw up report</button>`);
   }
   if (d.canSpend) actions.push(`<button class="btn btn-primary" id="cashSpendBtn">+ Record payment</button>`);
+  if (d.unlinkedCash) actions.splice(1, 0, `<button class="btn" id="cashLinkBtn">Link old cash payments (${d.unlinkedCash})</button>`);
   // Owner's decision, 23 Oct 2026: a float's name, ceiling, remarks and holder can be changed.
   if (d.canEditFloat) actions.splice(1, 0, `<button class="btn" id="cashEditBtn">Edit float</button>`);
   // Owner, 23 Nov 2026: the administrator keeps the list of expense categories.
@@ -16834,6 +16884,7 @@ async function pageCashAccount(root, accountId) {
   const on = (id, fn) => { const b = document.getElementById(id); if (b) b.onclick = fn; };
   on('cashBack', () => navigate('cash'));
   on('cashEditBtn', () => cashAccountEditDialog(a, !!d.canMoveProject, d.projects));
+  on('cashLinkBtn', () => cashLinkDialog(accountId, a, () => navigate('cash-account', accountId)));
   on('cashIssueBtn', () => cashIssueDialog(accountId, p));
   on('cashSpendBtn', () => cashSpendDialog(accountId, d));
   on('cashCatBtn', () => expenseCategoriesDialog(() => navigate('cash-account', accountId)));
@@ -23123,7 +23174,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 </script>
 <script>
 /* Update check, added by site/build.ts. Nothing reloads by itself: a form being typed is never lost. */
-window.PMS_BUILD = '82ac87cb0436';
+window.PMS_BUILD = '99b934222754';
 (function () {
   if (!/^https?:$/.test(location.protocol)) return;
   var shown = false, last = 0;
